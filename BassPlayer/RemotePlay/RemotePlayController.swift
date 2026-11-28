@@ -215,7 +215,9 @@ final class RemotePlayController: ObservableObject {
         let audio = RemotePlayAudio(bassLink: BassLinkHolder.shared)
         let session = ChiakiSession()
         let sink = frameSink
-        decoder.onFrame = { pb, time in sink.push(pb, time: time) }
+        // 4K upscaling (MetalFX spatial) for SDR streams; HDR keeps its native 10-bit path.
+        let upscaler = (settings.upscale4K && settings.codec != .h265HDR) ? RemotePlayUpscaler() : nil
+        decoder.onFrame = { pb, time in sink.push(upscaler?.upscale(pb) ?? pb, time: time) }
         session.onVideo = { buf, lost, recovered in decoder.decode(buf, framesLost: lost, recovered: recovered) }
         session.onAudioFormat = { ch, rate in audio.configure(channels: ch, sampleRate: rate) }
         session.onAudio = { pcm, frames in audio.push(pcm, frames: frames) }

@@ -49,6 +49,8 @@ struct RemotePlaySettings: Codable, Equatable {
     var dualSenseEffects = true
     /// Gyro and accelerometer from the controller (games that use motion aiming).
     var motion = false
+    /// Upscale the decoded frame to 4K with MetalFX spatial upscaling (SDR streams only).
+    var upscale4K = true
 }
 
 /// The 8-byte account ID in the forms people have it: base64 (what the get-pin payload and
