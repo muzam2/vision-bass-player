@@ -17,9 +17,11 @@ final class RemotePlayAudio {
     private(set) var sampleRate: Double = 48_000
 
     /// Jitter buffer: start playing at `startMs`, trim back to `trimToMs` above `maxMs`.
-    var startMs: Double = 40
-    var maxMs: Double = 160
-    var trimToMs: Double = 60
+    /// Deep enough to absorb the headset's ~10 ms IO quantum and the mixer tap's 512-frame
+    /// pulls without starving (shallower values underran ~7x/s on device).
+    var startMs: Double = 100
+    var maxMs: Double = 400
+    var trimToMs: Double = 150
 
     init(bassLink: BassLink?) {
         self.bassLink = bassLink
@@ -91,7 +93,7 @@ final class RemotePlayAudio {
         guard format.sampleRate > 0 else { return }
         let extractor = self.extractor
         extractor.configure(sampleRate: format.sampleRate, channels: Int(format.channelCount), interleaved: format.isInterleaved)
-        mixer.installTap(onBus: 0, bufferSize: 1024, format: nil) { buffer, _ in
+        mixer.installTap(onBus: 0, bufferSize: 512, format: nil) { buffer, _ in
             let f = buffer.format
             if f.sampleRate != extractor.sampleRate || Int(f.channelCount) != extractor.channels || f.isInterleaved != extractor.interleaved {
                 extractor.configure(sampleRate: f.sampleRate, channels: Int(f.channelCount), interleaved: f.isInterleaved)
