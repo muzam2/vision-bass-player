@@ -13,6 +13,7 @@ import os
 /// failure returns `nil` and the caller shows the native frame, so the stream never breaks.
 /// 10-bit (HDR) frames are left alone — the caller does not build an upscaler for the HDR codec,
 /// and `upscale(_:)` also skips anything that is not 8-bit 4:2:0.
+@available(visionOS 1.0, tvOS 27.1, iOS 16.0, macOS 13.0, *)
 final class RemotePlayUpscaler {
     private let device: MTLDevice
     private let commandQueue: MTLCommandQueue

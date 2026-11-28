@@ -216,8 +216,14 @@ final class RemotePlayController: ObservableObject {
         let session = ChiakiSession()
         let sink = frameSink
         // 4K upscaling (MetalFX spatial) for SDR streams; HDR keeps its native 10-bit path.
-        let upscaler = (settings.upscale4K && settings.codec != .h265HDR) ? RemotePlayUpscaler() : nil
-        decoder.onFrame = { pb, time in sink.push(upscaler?.upscale(pb) ?? pb, time: time) }
+        // MetalFX needs visionOS 1 / tvOS 27.1; without it the frame passes through untouched.
+        var upscale: (CVPixelBuffer) -> CVPixelBuffer = { $0 }
+        if settings.upscale4K, settings.codec != .h265HDR,
+           #available(visionOS 1.0, tvOS 27.1, iOS 16.0, macOS 13.0, *) {
+            let upscaler = RemotePlayUpscaler()
+            upscale = { upscaler?.upscale($0) ?? $0 }
+        }
+        decoder.onFrame = { pb, time in sink.push(upscale(pb), time: time) }
         session.onVideo = { buf, lost, recovered in decoder.decode(buf, framesLost: lost, recovered: recovered) }
         session.onAudioFormat = { ch, rate in audio.configure(channels: ch, sampleRate: rate) }
         session.onAudio = { pcm, frames in audio.push(pcm, frames: frames) }
