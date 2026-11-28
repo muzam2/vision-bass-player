@@ -391,6 +391,7 @@ struct ImmersiveControlPanel: View {
     @EnvironmentObject private var model: ImmersiveScreenModel
     @Environment(\.dismissImmersiveSpace) private var dismissImmersiveSpace
     @Environment(\.openWindow) private var openWindow
+    @ObservedObject private var rp = RemotePlayController.shared
 
     var body: some View {
         VStack(spacing: 14) {
@@ -412,6 +413,17 @@ struct ImmersiveControlPanel: View {
                     }
                 }
                 TransportBar(item: item, playback: library.playback, session: session)
+            } else if rp.cinemaShowing, rp.state == .streaming {
+                HStack(spacing: 14) {
+                    Text("PlayStation").font(.title3.weight(.semibold)).lineLimit(1)
+                    Spacer()
+                    // visionOS keeps the controller's own PS button for its system menu, so the
+                    // cinema needs its own way to reach the console.
+                    Button { rp.pressPS() } label: { Label("PS", systemImage: "house.fill") }
+                    Button { rp.sleepConsole() } label: { Label("Rest mode", systemImage: "moon.fill") }
+                    Button { exitCinema() } label: { Label("Exit cinema", systemImage: "rectangle.on.rectangle") }
+                        .buttonStyle(.borderedProminent)
+                }
             } else {
                 HStack {
                     Text("Nothing playing").font(.title3).foregroundStyle(.secondary)
