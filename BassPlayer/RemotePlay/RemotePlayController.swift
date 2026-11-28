@@ -280,6 +280,12 @@ final class RemotePlayController: ObservableObject {
         session?.sleepConsole()
     }
 
+    /// Send a momentary PS-button press (for the on-screen button; visionOS reserves the
+    /// controller's own PS/Home button for its system menu).
+    func pressPS() {
+        input.pulsePS()
+    }
+
     func requestKeyframe() {
         session?.requestKeyframe()
     }

@@ -152,6 +152,30 @@ final class RemotePlayInput {
         session.setController(&s)
     }
 
+    /// Momentary PS-button press, for the on-screen button. visionOS keeps the controller's
+    /// own PS/Home button for its system menu, so the UI needs a way to reach the PS5. Sends a
+    /// neutral state with only PS held, then releases it; the next real controller event (if any)
+    /// restores the full state.
+    func pulsePS() {
+        queue.async { [weak self] in
+            self?.sendButtonsOnly(UInt32(RP_BUTTON_PS))
+        }
+        queue.asyncAfter(deadline: .now() + 0.12) { [weak self] in
+            self?.sendButtonsOnly(0)
+        }
+    }
+
+    private func sendButtonsOnly(_ buttons: UInt32) {
+        guard let session else { return }
+        var s = rp_controller_state()        // zero = neutral sticks (0) and triggers (0)
+        s.buttons = buttons
+        s.orient_w = 1
+        s.accel_y = 1
+        s.touches.0 = rp_touch(x: 0, y: 0, id: -1)
+        s.touches.1 = rp_touch(x: 0, y: 0, id: -1)
+        session.setController(&s)
+    }
+
     private func axis(_ v: Float) -> Int16 {
         Int16(max(-32767, min(32767, (v * 32767).rounded())))
     }
