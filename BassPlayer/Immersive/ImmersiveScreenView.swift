@@ -392,6 +392,8 @@ struct ImmersiveControlPanel: View {
     @Environment(\.dismissImmersiveSpace) private var dismissImmersiveSpace
     @Environment(\.openWindow) private var openWindow
     @ObservedObject private var rp = RemotePlayController.shared
+    @ObservedObject private var picture = PictureAdjustments.shared
+    @State private var showPicture = false
 
     var body: some View {
         VStack(spacing: 14) {
@@ -458,6 +460,17 @@ struct ImmersiveControlPanel: View {
             }
             .font(.callout)
             .labelStyle(.iconOnly)
+            HStack {
+                Button { showPicture.toggle(); onInteract() } label: {
+                    Label(showPicture ? "Hide picture adjustment" : "Picture adjustment",
+                          systemImage: "slider.horizontal.below.sun.max")
+                }
+                Spacer()
+            }
+            if showPicture {
+                VStack(alignment: .leading, spacing: 10) { PictureAdjustmentControls() }
+                    .frame(maxWidth: 640, alignment: .leading)
+            }
             if !debugLine.isEmpty {
                 Text(debugLine).font(.system(size: 12, design: .monospaced)).foregroundStyle(.secondary).lineLimit(1)
             }
@@ -470,6 +483,7 @@ struct ImmersiveControlPanel: View {
         .onChange(of: model.curvature) { _, _ in onInteract() }
         .onChange(of: model.height) { _, _ in onInteract() }
         .onChange(of: model.tilt) { _, _ in onInteract() }
+        .onChange(of: picture.values) { _, _ in onInteract() }
     }
 
     /// Back to the window: open it (or the library when nothing plays) *before* the space goes,
@@ -543,6 +557,9 @@ struct ImmersiveScreenSettings: View {
                 Picker("Subtitle size", selection: $subtitlePercent) {
                     ForEach(SubtitleSize.options, id: \.self) { p in Text(p == 100 ? "Normal" : "\(p) %").tag(p) }
                 }
+            }
+            Section("Picture adjustment") {
+                PictureAdjustmentControls()
             }
             Section("Room") {
                 Toggle("Full immersion (hide passthrough)", isOn: $model.darkRoom)

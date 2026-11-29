@@ -42,6 +42,8 @@ struct BassPlayerApp: App {
         }
 
         FFmpegConfig.apply()
+        // Picture adjustment (Settings → Picture adjustment) on every film frame KSPlayer shows.
+        PictureAdjustments.shared.installFilmHook()
         if UserDefaults.standard.bool(forKey: "diag.live"),
            let url = URL(string: UserDefaults.standard.string(forKey: "diag.uploadURL") ?? "http://192.168.0.191:8799/log") {
             DiagLog.shared.setLive(url: url)
@@ -65,6 +67,7 @@ struct BassPlayerApp: App {
                 }
         }
         .defaultSize(width: 1280, height: 820)
+        .handlesExternalEvents(matching: Set(ExternalPlayLink.schemes))
 
         // The player lives in its own window so the library stays usable beside it.
         WindowGroup(id: PlayerWindow.id, for: MediaItem.self) { $item in
@@ -73,6 +76,7 @@ struct BassPlayerApp: App {
                 .environmentObject(immersive)
         }
         .defaultSize(width: 1600, height: 900)
+        .handlesExternalEvents(matching: [])
         // Never restore the player at launch: if a file crashes the player, restoration would
         // reopen the same file and crash again before the user can do anything.
         .restorationBehavior(.disabled)
@@ -84,6 +88,7 @@ struct BassPlayerApp: App {
                 .environmentObject(immersive)
         }
         .defaultSize(width: 1600, height: 900)
+        .handlesExternalEvents(matching: [])
         .restorationBehavior(.disabled)
 
         ImmersiveSpace(id: ImmersiveScreenSpace.id) {

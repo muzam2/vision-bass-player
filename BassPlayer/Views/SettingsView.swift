@@ -18,12 +18,14 @@ struct SettingsView: View {
     @State private var diagShow = false
     @State private var diagStatus: String?
     @State private var diagBusy = false
+    @ObservedObject private var picture = PictureAdjustments.shared
 
     var body: some View {
         NavigationStack {
             ScrollViewReader { proxy in
                 Form {
                     playback
+                    pictureSection
                     jellyfinSection
                     plexSection
                     youtubeSection
@@ -52,6 +54,24 @@ struct SettingsView: View {
     }
 
     // MARK: Sections
+
+    private var pictureSection: some View {
+        Section {
+            NavigationLink {
+                PictureAdjustmentView()
+            } label: {
+                LabeledContent {
+                    Text(picture.values.isNeutral ? "Off" : "On")
+                } label: {
+                    Label("Picture adjustment", systemImage: "slider.horizontal.below.sun.max")
+                }
+            }
+        } header: {
+            Label("Picture", systemImage: "photo.tv")
+        } footer: {
+            Text("Brightness, contrast, saturation, gamma and sharpness for films and Remote Play.")
+        }
+    }
 
     private var playback: some View {
         Section {

@@ -49,7 +49,7 @@ struct RemotePlaySettings: Codable, Equatable {
     var dualSenseEffects = true
     /// Gyro and accelerometer from the controller (games that use motion aiming).
     var motion = false
-    /// Upscale the decoded frame to 4K with MetalFX spatial upscaling (SDR streams only).
+    /// Upscale the decoded frame to 4K with MetalFX spatial upscaling (SDR and HDR).
     var upscale4K = true
 }
 

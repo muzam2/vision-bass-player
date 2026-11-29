@@ -12,6 +12,7 @@ struct RemotePlayStreamView: View {
     @ObservedObject private var rp = RemotePlayController.shared
     @AppStorage("rp.showStats") private var showStats = false
     @State private var loginPin = ""
+    @State private var showPicture = false
     #if os(visionOS)
     @EnvironmentObject private var immersive: ImmersiveScreenModel
     @Environment(\.openImmersiveSpace) private var openSpace
@@ -44,6 +45,7 @@ struct RemotePlayStreamView: View {
         }
         #else
         .overlay(alignment: .bottom) { controls.padding(.bottom, 40) }
+        .sheet(isPresented: $showPicture) { PictureAdjustmentView() }
         #endif
         .alert("Console passcode", isPresented: Binding(get: { rp.loginPinRequest != nil }, set: { if !$0 { rp.loginPinRequest = nil } })) {
             SecureField("Passcode", text: $loginPin)
@@ -114,6 +116,10 @@ struct RemotePlayStreamView: View {
             #endif
             Button { rp.pressPS() } label: { Label("PS", systemImage: "house.fill") }
                 .disabled(rp.state != .streaming)
+            Button { showPicture.toggle() } label: { Label("Picture", systemImage: "slider.horizontal.below.sun.max") }
+                #if os(visionOS)
+                .popover(isPresented: $showPicture) { PictureAdjustmentPanel().frame(width: 440).padding(24) }
+                #endif
             Button { showStats.toggle() } label: { Label("Stats", systemImage: "chart.bar") }
             Button { rp.sleepConsole() } label: { Label("Rest mode", systemImage: "moon.fill") }
                 .disabled(rp.state != .streaming)

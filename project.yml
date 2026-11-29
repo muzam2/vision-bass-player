@@ -105,6 +105,9 @@ targets:
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
           NSAllowsLocalNetworking: true
+        CFBundleURLTypes:
+          - CFBundleURLName: com.muzam2.bassplayer.play
+            CFBundleURLSchemes: [bassplayer, outplayer, open-vidhub]
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: true
           UIApplicationPreferredDefaultSceneSessionRole: UIWindowSceneSessionRoleApplication
@@ -149,6 +152,9 @@ targets:
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
           NSAllowsLocalNetworking: true
+        CFBundleURLTypes:
+          - CFBundleURLName: com.muzam2.bassplayer.play
+            CFBundleURLSchemes: [bassplayer, outplayer, open-vidhub]
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
           UIApplicationPreferredDefaultSceneSessionRole: UIWindowSceneSessionRoleApplication

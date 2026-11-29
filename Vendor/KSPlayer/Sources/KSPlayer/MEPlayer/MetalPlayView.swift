@@ -406,10 +406,16 @@ extension MetalPlayView {
             let sar = pixelBuffer.aspectRatio
             // Dolby Vision profile 5 must go through our Metal shader; the display layer can't map IPT.
             let dovi = frame.dovi?.needsMapping == true ? frame.dovi : nil
+            // Bass Player patch: picture adjustment on hardware frames, before both the window
+            // and the frame sink (cinema). Dolby Vision profile 5 goes through the Metal shader.
+            var shownPixelBuffer: PixelBufferProtocol = pixelBuffer
+            if dovi == nil, let cv = pixelBuffer.cvPixelBuffer {
+                shownPixelBuffer = VideoFrameTransform.shared.apply(cv)
+            }
             shared.noteFrame(frame, pixelBuffer: nil)
             renderStats.presented += 1
-            frameSink?(frame, pixelBuffer, cmtime)
-            if dovi == nil, let pixelBuffer = pixelBuffer.cvPixelBuffer, options.isUseDisplayLayer() {
+            frameSink?(frame, shownPixelBuffer, cmtime)
+            if dovi == nil, let pixelBuffer = shownPixelBuffer.cvPixelBuffer, options.isUseDisplayLayer() {
                 if displayView.isHidden {
                     displayView.isHidden = false
                     metalView.isHidden = true

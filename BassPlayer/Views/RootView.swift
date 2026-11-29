@@ -49,7 +49,20 @@ struct RootView: View {
         }
         #endif
         .onAppear(perform: applyScreenOverride)
+        .onOpenURL(perform: openLink)
+        .handlesExternalEvents(preferring: Set(ExternalPlayLink.schemes), allowing: Set(ExternalPlayLink.schemes))
         .lookToScroll()
+    }
+
+    /// A stream handed over by another app (Nuvio's "Outplayer" choice, or bassplayer://).
+    /// Only the scheme and host are logged: debrid links carry access tokens.
+    private func openLink(_ url: URL) {
+        guard let item = ExternalPlayLink.item(from: url) else {
+            DiagLog.log("ignored link \(url.scheme ?? "?")://\(url.host ?? "")", "playback")
+            return
+        }
+        DiagLog.log("link from \(url.scheme ?? "?"): \(item.title) (\(item.directURL?.host ?? "?"))", "playback")
+        library.play(item)
     }
 
     private func tabLabel(_ tab: AppTab) -> some View {
