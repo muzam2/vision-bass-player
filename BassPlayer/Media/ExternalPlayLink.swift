@@ -34,7 +34,7 @@ enum ExternalPlayLink {
         let ext = (stream.path as NSString).pathExtension.lowercased()
 
         var item = MediaItem(
-            id: "link:\(stableHash(stream.absoluteString))", source: .nas, title: title,
+            id: "link:\(stableHash(stream.absoluteString))", source: .nuvio, title: title,
             subtitle: scheme == "bassplayer" ? "Shared link" : "From Nuvio",
             overview: nil, runtimeMinutes: nil, posterURL: nil,
             directURL: stream, avPlayerURL: stream,

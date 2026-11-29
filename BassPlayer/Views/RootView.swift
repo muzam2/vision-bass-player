@@ -21,6 +21,7 @@ struct RootView: View {
             Tab(value: AppTab.home) { HomeView() } label: { tabLabel(.home) }
             Tab(value: AppTab.jellyfin) { LibraryGridView(source: .jellyfin) } label: { tabLabel(.jellyfin) }
             Tab(value: AppTab.plex) { LibraryGridView(source: .plex) } label: { tabLabel(.plex) }
+            Tab(value: AppTab.nuvio) { NuvioView() } label: { tabLabel(.nuvio) }
             Tab(value: AppTab.youtube) { YouTubeView() } label: { tabLabel(.youtube) }
             Tab(value: AppTab.nas) { NASBrowserView() } label: { tabLabel(.nas) }
             Tab(value: AppTab.playstation) { RemotePlayView() } label: { tabLabel(.playstation) }

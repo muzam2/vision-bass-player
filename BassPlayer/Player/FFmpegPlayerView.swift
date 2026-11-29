@@ -260,6 +260,9 @@ final class FFmpegSession: ObservableObject {
     /// (and starts opening the URL) in makeUIView, which can precede onAppear.
     func configure(for item: MediaItem) {
         if let ua = item.userAgent { options.userAgent = ua }    // YouTube URLs are tied to the requesting client
+        if let headers = item.httpHeaders?.filter({ $0.key.caseInsensitiveCompare("User-Agent") != .orderedSame }), !headers.isEmpty {
+            options.appendHeader(headers)                          // Stremio addons' proxyHeaders
+        }
         if item.source == .youtube {
             // YouTube plays from a local single-variant master (HLSVariantPicker) whose
             // playlists and segments are https: a file-opened HLS is limited to local protocols

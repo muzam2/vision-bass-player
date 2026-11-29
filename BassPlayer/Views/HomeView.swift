@@ -11,6 +11,7 @@ struct HomeView: View {
             case .jellyfin, .plex: return library.isSignedIn(source)
             case .youtube: return true
             case .nas: return !library.nas.shares.isEmpty
+            case .nuvio: return true
             }
         }
     }

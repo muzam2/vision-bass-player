@@ -8,6 +8,7 @@ struct BassPlayerApp: App {
     @StateObject private var plex: PlexClient
     @StateObject private var youtube: YouTubeClient
     @StateObject private var nas: NASClient
+    @StateObject private var nuvio: NuvioClient
     @StateObject private var bassLink: BassLink
     #if os(visionOS)
     @StateObject private var immersive = ImmersiveScreenModel()
@@ -30,11 +31,13 @@ struct BassPlayerApp: App {
         let px = PlexClient()
         let yt = YouTubeClient()
         let ns = NASClient()
-        let lib = LibraryStore(jellyfin: jf, plex: px, youtube: yt, nas: ns)
+        let nv = NuvioClient()
+        let lib = LibraryStore(jellyfin: jf, plex: px, youtube: yt, nas: ns, nuvio: nv)
         _jellyfin = StateObject(wrappedValue: jf)
         _plex = StateObject(wrappedValue: px)
         _youtube = StateObject(wrappedValue: yt)
         _nas = StateObject(wrappedValue: ns)
+        _nuvio = StateObject(wrappedValue: nv)
         _library = StateObject(wrappedValue: lib)
 
         if DemoData.isEnabled {
@@ -122,6 +125,7 @@ private struct AppEnvironment: ViewModifier {
             .environmentObject(plex)
             .environmentObject(youtube)
             .environmentObject(nas)
+            .environmentObject(library.nuvio)
             .environmentObject(bassLink)
     }
 }

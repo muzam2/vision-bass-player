@@ -357,17 +357,25 @@ own Metal shader).
 
 ## 10g. Nuvio
 
-[Nuvio](https://github.com/tapframe/NuvioMobile) (a Stremio-style app that plays streams
-from Stremio addons) can hand a stream to an external player. Bass Player answers to the
-players Nuvio knows as **Outplayer** and **VidHub**:
+The **Nuvio** tab works like [Nuvio](https://github.com/tapframe/NuvioMobile) itself: it is
+a front end for Stremio addons.
 
-1. Install Nuvio on the Vision Pro (its iOS build; it runs as a compatible app).
-2. In Nuvio's player settings choose the external player **Outplayer** (it passes the title
-   too; VidHub works but sends the link only).
-3. Pick something in Nuvio and a stream: Bass Player opens and plays it, with the sub.
+1. **Addons** (top right) → paste an addon's link and **Install addon**. In Nuvio the links
+   are under Settings → Addons; configurable addons (AIOStreams, Torrentio, debrid addons)
+   show theirs on their configure page, and `stremio://` install links work too. Cinemeta
+   (titles and search) is there from the start; you need at least one **stream** addon.
+2. The tab shows each addon's catalogues as rows; search covers every addon that can search.
+3. Open a film (streams are listed under it) or a series (pick a season and an episode).
+   Streams are grouped by addon; tap one and it plays in Bass Player, with the sub.
 
-Anything else can use `bassplayer://play?url=<stream>&title=<name>&sub=<subtitle url>`.
-Debrid and other web links play; torrent streams have to go through Nuvio's own player.
+Bass Player plays direct links (debrid, Usenet, HTTP). Plain torrent streams are shown but
+greyed out — use a debrid addon. Resume and Continue Watching follow the title, not the link,
+and fetch a fresh link from the same addon when you come back. Nuvio's own account (synced
+addons and library) lives on Nuvio's private server, so addons are added here by link.
+
+The Nuvio app can also hand a stream over: in its player settings choose the external player
+**Outplayer** (Bass Player answers to it; VidHub works too but sends no title). Anything else
+can use `bassplayer://play?url=<stream>&title=<name>&sub=<subtitle url>`.
 
 ## 11. Troubleshooting
 

@@ -109,8 +109,11 @@ See **docs/SETUP-GUIDE.md** for the step-by-step setup.
 - **Picture adjustment:** brightness, contrast, saturation, gamma and sharpness (Settings →
   Picture adjustment), one set for films and Remote Play, in the window and the cinema, SDR
   and HDR. Neutral settings cost nothing.
-- **Nuvio:** pick **Outplayer** as Nuvio's external player and its streams open in Bass
-  Player (with the sub). `bassplayer://play?url=…&title=…` works from anything else.
+- **Nuvio:** a Nuvio tab, like Plex's: install Stremio addons by link (the same ones Nuvio
+  uses), browse their catalogues, search, open a film or series, pick a stream from any addon
+  and it plays here with the sub. Continue Watching fetches a fresh link when a debrid link has
+  expired. The Nuvio app itself can also hand streams over (choose **Outplayer** as its external
+  player); `bassplayer://play?url=…&title=…` works from anything else.
 - **Two devices, one sub:** receiver accepts both and follows whichever is sending.
 
 ## Wire protocol
