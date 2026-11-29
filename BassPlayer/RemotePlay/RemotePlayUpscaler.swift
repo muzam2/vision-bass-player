@@ -18,7 +18,10 @@ final class RemotePlayUpscaler {
     private let device: MTLDevice
     private let commandQueue: MTLCommandQueue
     private let ciContext: CIContext
-    private let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
+    /// Keep the source's video encoding (BT.709 primaries and transfer) rather than converting to
+    /// sRGB, and tag the output to match, so the window layer and the cinema's video material show
+    /// the upscaled frame exactly as they show the native one (untagged RGB came out washed out).
+    private let colorSpace = CGColorSpace(name: CGColorSpace.itur_709)!
 
     private var scaler: MTLFXSpatialScaler?
     private var inputTexture: MTLTexture?
@@ -71,7 +74,7 @@ final class RemotePlayUpscaler {
             guard setup(inW: w, inH: h, outW: oW, outH: oH) else { return nil }
         }
         guard let scaler, let inputTexture,
-              let out = dequeue(),
+              let out = dequeue().map(tagged),
               let outputTexture = ioSurfaceTexture(from: out, usage: outputTextureUsage),
               let command = commandQueue.makeCommandBuffer() else { return nil }
 
@@ -141,6 +144,15 @@ final class RemotePlayUpscaler {
             attrs as CFDictionary, &p)
         pool = p
         return status == kCVReturnSuccess && p != nil
+    }
+
+    /// BT.709 primaries and transfer function, as the SDR source carries.
+    private func tagged(_ pb: CVPixelBuffer) -> CVPixelBuffer {
+        CVBufferSetAttachment(pb, kCVImageBufferColorPrimariesKey,
+                              kCVImageBufferColorPrimaries_ITU_R_709_2, .shouldPropagate)
+        CVBufferSetAttachment(pb, kCVImageBufferTransferFunctionKey,
+                              kCVImageBufferTransferFunction_ITU_R_709_2, .shouldPropagate)
+        return pb
     }
 
     private func dequeue() -> CVPixelBuffer? {
