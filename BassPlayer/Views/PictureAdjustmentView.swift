@@ -11,7 +11,9 @@ struct PictureAdjustmentView: View {
                 Text("Applies to films and PlayStation Remote Play, in the window and in the cinema. Gamma above 1 darkens the mid-tones, below 1 lifts them. Changes show straight away.")
             }
         }
+        #if !os(tvOS)
         .formStyle(.grouped)
+        #endif
         .navigationTitle("Picture adjustment")
     }
 }
