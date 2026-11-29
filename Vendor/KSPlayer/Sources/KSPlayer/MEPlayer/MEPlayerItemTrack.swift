@@ -152,6 +152,13 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
                     }
                 }
                 if let frame = frame as? Frame {
+                    // Bass Player patch: picture adjustment here, on the decode thread, so the
+                    // frame is ready before it is due and nothing runs at display time. Dolby
+                    // Vision profile 5 is mapped by the Metal shader instead.
+                    if let video = frame as? VideoVTBFrame, video.dovi?.needsMapping != true,
+                       let cv = video.corePixelBuffer?.cvPixelBuffer {
+                        video.corePixelBuffer = VideoFrameTransform.shared.apply(cv)
+                    }
                     self.outputRenderQueue.push(frame)
                     self.outputRenderQueue.fps = packet.assetTrack.nominalFrameRate
                 }

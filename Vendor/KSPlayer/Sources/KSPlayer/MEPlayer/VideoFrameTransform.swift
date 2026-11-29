@@ -2,11 +2,11 @@
 //  VideoFrameTransform.swift
 //  KSPlayer — Bass Player patch
 //
-//  An app-supplied pass over every hardware (CVPixelBuffer) video frame just before it is shown:
-//  the display-link loop (window and the frame sink that feeds the cinema screen) and the
-//  timestamped frame pump both call it. Bass Player uses it for picture adjustment. Returning
-//  nil keeps the original frame. Called on the display-link thread or the frame-pump queue, so
-//  the closure must be thread-safe and quick.
+//  An app-supplied pass over every hardware (CVPixelBuffer) video frame as it comes out of the
+//  decoder (MEPlayerItemTrack, before the frame joins the output queue), so it is ready before
+//  it is due and the display path (window, cinema frame sink, timestamped pump) does no extra
+//  work. Bass Player uses it for picture adjustment. Returning nil keeps the original frame.
+//  Called on the decode thread; the closure must be thread-safe.
 //
 
 import CoreVideo

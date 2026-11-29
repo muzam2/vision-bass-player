@@ -720,12 +720,11 @@ final class TimestampedVideoPresenter: TimestampedPresenting, @unchecked Sendabl
 
     private func enqueue(_ frame: VideoVTBFrame, renderer: AVSampleBufferVideoRenderer, source: OutputRenderSourceDelegate, lookahead: Double, hostNow: Double) {
         lastPTS = frame.seconds
-        guard let decoded = frame.corePixelBuffer?.cvPixelBuffer else {
+        // (Picture adjustment is applied when the frame is decoded: MEPlayerItemTrack.)
+        guard let pixelBuffer = frame.corePixelBuffer?.cvPixelBuffer else {
             stats.unwrappable += 1
             return
         }
-        // Bass Player patch: picture adjustment, on the pump queue (off the main thread).
-        let pixelBuffer = VideoFrameTransform.shared.apply(decoded)
         // Same aspect handling as the display-link loop (one eye of a packed 3D frame).
         let par = pixelBuffer.size
         let sar = pixelBuffer.aspectRatio

@@ -378,9 +378,11 @@ marked "Bass Player patch" in the source):
 - `MEPlayer/KSMEPlayer.swift` — passes `playbackRate` and the start of a seek to the view;
   leaves the layer's control timebase alone while the pump owns it.
 - `AVPlayer/KSOptions.swift` — `videoDelay` behind a lock (read by the pump).
-- `MEPlayer/VideoFrameTransform.swift` (new) — app hook over every hardware frame before it
-  is shown; called in `MetalPlayView.draw` (window + frame sink → cinema) and
-  `TimestampedVideoPresenter.enqueue` (pump queue). Bass Player's picture adjustment
+- `MEPlayer/VideoFrameTransform.swift` (new) — app hook over every hardware frame as it leaves
+  the decoder; called in `MEPlayerItemTrack` before the frame joins the output queue (decode
+  thread), so the window, the cinema frame sink and the timestamped pump get the adjusted frame
+  with no display-time work. (It first ran in `MetalPlayView.draw`: ~5 ms per frame on the main
+  thread and a worse start-up stutter when the cinema opened.) Bass Player's picture adjustment
   (`Player/PictureAdjustments.swift`) installs it at launch.
 
 ### FFmpegKit (Vendor/FFmpegKit)
