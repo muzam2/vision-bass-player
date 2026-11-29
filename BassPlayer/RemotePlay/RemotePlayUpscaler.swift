@@ -7,9 +7,10 @@ import Metal
 import MetalFX
 import os
 
-/// Upscales a decoded Remote Play frame (PS5 maxes out at 1080p) to 4K with MetalFX spatial
-/// upscaling, so the picture is sharper than the display's default bilinear stretch — on the
-/// window and, more usefully, on the big cinema screen. SDR and HDR both:
+/// Upscales a decoded frame to 4K with MetalFX spatial upscaling, so the picture is sharper than
+/// the display's default bilinear stretch — on the window and, more usefully, on the big cinema
+/// screen. Used by Remote Play (PS5 maxes out at 1080p) and, when switched on, by the film
+/// player (on the decode thread, via KSPlayer's VideoFrameTransform). SDR and HDR both:
 ///
 /// - SDR (8-bit 4:2:0): Core Image renders BT.709 RGB, MetalFX upscales, out comes BGRA tagged
 ///   BT.709 (untagged RGB looked washed out in the cinema).
@@ -43,17 +44,18 @@ final class RemotePlayUpscaler {
     private var pool: CVPixelBufferPool?
     private var outputTextureUsage: MTLTextureUsage = [.shaderRead, .shaderWrite]
     private var inW = 0, inH = 0, outW = 0, outH = 0
-    private let targetHeight: Int
+    private let label: String
     /// A mode MetalFX turned down (e.g. no 10-bit output on this OS): don't keep asking.
     private var unavailable = Set<Bool>()
     private var warnedFormats = Set<OSType>()
 
-    init?(targetHeight: Int = 2160) {
+    /// `label` names the user in the log ("rp", "film").
+    init?(label: String = "rp") {
         guard let device = MTLCreateSystemDefaultDevice(),
               let queue = device.makeCommandQueue() else { return nil }
         self.device = device
         self.commandQueue = queue
-        self.targetHeight = targetHeight
+        self.label = label
         self.ciContext = CIContext(mtlDevice: device, options: [.cacheIntermediates: false])
     }
 
@@ -74,22 +76,26 @@ final class RemotePlayUpscaler {
         guard let m = Self.mode(for: src) else {
             let f = CVPixelBufferGetPixelFormatType(src)
             if warnedFormats.insert(f).inserted {
-                DiagLog.log("4K upscaling skipped: pixel format '\(pixelFormatName(f))' not 4:2:0 8/10-bit", "rp")
+                DiagLog.log("4K upscaling skipped: pixel format '\(pixelFormatName(f))' not 4:2:0 8/10-bit", label)
             }
             return nil
         }
         guard !unavailable.contains(m.hdr) else { return nil }
         let w = CVPixelBufferGetWidth(src)
         let h = CVPixelBufferGetHeight(src)
-        guard w > 0, h > 0, h < targetHeight else { return nil }   // already >= target: leave it
-        let oH = targetHeight
-        let oW = ((w * oH / h) + 1) & ~1                           // keep aspect, even width
+        guard w > 0, h > 0 else { return nil }
+        // Fit inside 3840×2160 keeping the shape (a 2.39:1 film becomes 3840×1608); frames
+        // that are already that size or bigger (4K, wide 3D side-by-side) are left alone.
+        let scale = min(3840.0 / Double(w), 2160.0 / Double(h))
+        guard scale > 1.05 else { return nil }
+        let oW = Int((Double(w) * scale).rounded()) & ~1
+        let oH = Int((Double(h) * scale).rounded()) & ~1
 
         if scaler == nil || m != mode || w != inW || h != inH || oW != outW || oH != outH {
             guard setup(m, inW: w, inH: h, outW: oW, outH: oH) else { return nil }
         }
         guard let scaler, let inputTexture,
-              let out = dequeue().map({ tagged($0, m) }),
+              let out = dequeue().map({ carryOver(from: src, to: $0, m) }),
               let outputTexture = ioSurfaceTexture(from: out, format: m.textureOut, usage: outputTextureUsage),
               let command = commandQueue.makeCommandBuffer() else { return nil }
 
@@ -127,7 +133,7 @@ final class RemotePlayUpscaler {
         desc.colorProcessingMode = .perceptual
         guard let scaler = desc.makeSpatialScaler(device: device) else {
             unavailable.insert(m.hdr)
-            DiagLog.log("MetalFX spatial scaler unavailable for \(m.label); showing native frames", "rp")
+            DiagLog.log("MetalFX spatial scaler unavailable for \(m.label); showing native frames", label)
             return false
         }
 
@@ -144,7 +150,7 @@ final class RemotePlayUpscaler {
         self.inputTexture = input
         self.outputTextureUsage = [.shaderRead, .shaderWrite, scaler.outputTextureUsage]
         self.inW = inW; self.inH = inH; self.outW = outW; self.outH = outH
-        DiagLog.log("4K upscaling on (\(m.label)): \(inW)x\(inH) → \(outW)x\(outH) (MetalFX spatial)", "rp")
+        DiagLog.log("4K upscaling on (\(m.label)): \(inW)x\(inH) → \(outW)x\(outH) (MetalFX spatial)", label)
         return true
     }
 
@@ -163,6 +169,15 @@ final class RemotePlayUpscaler {
             attrs as CFDictionary, &p)
         pool = p
         return status == kCVReturnSuccess && p != nil
+    }
+
+    /// The source's attachments (pixel aspect, HDR mastering data…) minus the clean aperture,
+    /// which describes the source size, then colour tags for what was rendered.
+    private func carryOver(from src: CVPixelBuffer, to pb: CVPixelBuffer, _ m: Mode) -> CVPixelBuffer {
+        CVBufferPropagateAttachments(src, pb)
+        CVBufferRemoveAttachment(pb, kCVImageBufferCleanApertureKey)
+        CVBufferRemoveAttachment(pb, kCVImageBufferYCbCrMatrixKey)
+        return tagged(pb, m)
     }
 
     /// Colour tags matching what was rendered: BT.709 for SDR, BT.2020 + PQ for HDR.

@@ -66,10 +66,11 @@ struct SettingsView: View {
                     Label("Picture adjustment", systemImage: "slider.horizontal.3")
                 }
             }
+            Toggle("4K upscaling for films and YouTube (MetalFX)", isOn: $picture.upscaleFilms)
         } header: {
             Label("Picture", systemImage: "photo.tv")
         } footer: {
-            Text("Brightness, contrast, saturation, gamma and sharpness for films and Remote Play.")
+            Text("Brightness, contrast, saturation, gamma and sharpness for films and Remote Play. 4K upscaling sharpens anything below 4K in the film player (Remote Play has its own switch); it costs GPU time and memory, so leave it off if the headset runs warm.")
         }
     }
 

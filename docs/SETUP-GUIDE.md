@@ -360,6 +360,11 @@ everything back; at the neutral values no processing happens at all.
 Not covered: Dolby Vision profile 5 films and software-decoded formats (drawn by the app's
 own Metal shader).
 
+**4K upscaling for films and YouTube** (Settings → Picture, off by default) sharpens anything
+below 4K in the film player with Apple's MetalFX upscaler, keeping the film's shape (a 2.39:1
+film goes to 3840×1608); 4K sources are left alone. It costs GPU time and memory on every
+frame — turn it off if the headset runs warm. Remote Play has its own switch.
+
 ## 10g. Nuvio
 
 The **Nuvio** tab works like [Nuvio](https://github.com/tapframe/NuvioMobile) itself: it is

@@ -41,6 +41,17 @@ final class PictureAdjustments: ObservableObject, @unchecked Sendable {
     /// Thread-safe copy for the render threads.
     var current: Values { lock.lock(); defer { lock.unlock() }; return snapshot }
 
+    /// 4K upscaling (MetalFX) for films, YouTube and everything else the film player shows.
+    /// Off by default: it costs GPU time and memory on every frame.
+    @Published var upscaleFilms: Bool {
+        didSet {
+            lock.lock(); upscaleSnapshot = upscaleFilms; lock.unlock()
+            UserDefaults.standard.set(upscaleFilms, forKey: "picture.upscaleFilms")
+        }
+    }
+    var upscaleFilmsNow: Bool { lock.lock(); defer { lock.unlock() }; return upscaleSnapshot }
+    private var upscaleSnapshot = false
+
     func reset() { values = Values() }
 
     private static let key = "picture.adjust"
@@ -55,15 +66,30 @@ final class PictureAdjustments: ObservableObject, @unchecked Sendable {
         }
         values = v
         snapshot = v
+        let up = UserDefaults.standard.bool(forKey: "picture.upscaleFilms")
+        upscaleFilms = up
+        upscaleSnapshot = up
     }
 
     /// Film playback: every hardware frame KSPlayer shows (window, cinema, timestamped pump)
     /// goes through the processor. Remote Play applies the same values in its own frame path.
     func installFilmHook() {
         let processor = PictureProcessor(label: "film")
+        // 4K upscaling when switched on (it applies the picture controls in the same pass);
+        // otherwise the picture controls alone, at the frame's own size.
+        var upscale: (CVPixelBuffer) -> CVPixelBuffer? = { _ in nil }
+        #if canImport(MetalFX)
+        if #available(visionOS 1.0, tvOS 27.1, iOS 16.0, macOS 13.0, *) {
+            let upscaler = RemotePlayUpscaler(label: "film")
+            upscale = { [weak self] pb in
+                guard let self, self.upscaleFilmsNow else { return nil }
+                return upscaler?.upscale(pb)
+            }
+        }
+        #endif
         VideoFrameTransform.shared.transform = { [weak self] pixelBuffer in
             guard let self else { return nil }
-            return processor.process(pixelBuffer, self.current)
+            return upscale(pixelBuffer) ?? processor.process(pixelBuffer, self.current)
         }
     }
 }
