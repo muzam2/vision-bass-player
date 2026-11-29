@@ -21,7 +21,7 @@ final class RemotePlayController: ObservableObject {
     }
 
     @Published private(set) var consoles: [PSConsole] = []
-    @Published var settings: RemotePlaySettings { didSet { saveSettings() } }
+    @Published var settings: RemotePlaySettings { didSet { saveSettings(); input.touchesEnabled = settings.touchpadTouches } }
     /// Last account ID typed or received, offered for the next pairing.
     @Published var accountIDText: String { didSet { UserDefaults.standard.set(accountIDText, forKey: "rp.accountID") } }
     @Published private(set) var hostStates: [UUID: Chiaki.HostState] = [:]
@@ -246,6 +246,7 @@ final class RemotePlayController: ObservableObject {
         self.session = session
         input.motionEnabled = settings.motion
         input.triggerEffectsEnabled = settings.dualSenseEffects
+        input.touchesEnabled = settings.touchpadTouches
 
         let config = ChiakiSession.Config(console: console, settings: settings)
         do {

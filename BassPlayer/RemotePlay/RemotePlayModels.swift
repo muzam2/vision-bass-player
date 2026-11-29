@@ -51,6 +51,8 @@ struct RemotePlaySettings: Codable, Equatable {
     var motion = false
     /// Upscale the decoded frame to 4K with MetalFX spatial upscaling (SDR and HDR).
     var upscale4K = true
+    /// Send touchpad finger positions (swipes). Off by default: only the click is sent.
+    var touchpadTouches = false
 }
 
 extension RemotePlaySettings {
@@ -67,6 +69,7 @@ extension RemotePlaySettings {
         s.dualSenseEffects = try c.decodeIfPresent(Bool.self, forKey: .dualSenseEffects) ?? s.dualSenseEffects
         s.motion = try c.decodeIfPresent(Bool.self, forKey: .motion) ?? s.motion
         s.upscale4K = try c.decodeIfPresent(Bool.self, forKey: .upscale4K) ?? s.upscale4K
+        s.touchpadTouches = try c.decodeIfPresent(Bool.self, forKey: .touchpadTouches) ?? s.touchpadTouches
         self = s
     }
 }

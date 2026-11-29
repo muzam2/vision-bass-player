@@ -144,6 +144,7 @@ struct RemotePlayView: View {
             Toggle("4K upscaling (MetalFX)", isOn: $rp.settings.upscale4K)
             Toggle("Adaptive triggers (DualSense)", isOn: $rp.settings.dualSenseEffects)
             Toggle("Motion controls", isOn: $rp.settings.motion)
+            Toggle("Touchpad touches (swipes)", isOn: $rp.settings.touchpadTouches)
         } header: {
             Label("Stream", systemImage: "slider.horizontal.3")
         } footer: {

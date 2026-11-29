@@ -17,6 +17,9 @@ final class RemotePlayInput {
     private var observers: [NSObjectProtocol] = []
     var motionEnabled = false
     var triggerEffectsEnabled = true
+    /// Forward finger positions on the touchpad. Off: only the touchpad click reaches the console
+    /// (a resting thumb made games react on the owner's PS5).
+    var touchesEnabled = false
 
     // Touchpad bookkeeping (chiaki wants a 7-bit id per finger, new id per touch).
     private var nextTouchID: Int8 = 0
@@ -125,9 +128,13 @@ final class RemotePlayInput {
         s.touches.1 = rp_touch(x: 0, y: 0, id: -1)
         if let ds = pad as? GCDualSenseGamepad {
             on(ds.touchpadButton.isPressed, Int(RP_BUTTON_TOUCHPAD))
-            s.touches.0 = touch(0, ds.touchpadPrimary)
-            s.touches.1 = touch(1, ds.touchpadSecondary)
-            logTouchpad(click: ds.touchpadButton, primary: s.touches.0)
+            let primary = touch(0, ds.touchpadPrimary)
+            let secondary = touch(1, ds.touchpadSecondary)
+            logTouchpad(click: ds.touchpadButton, primary: primary)
+            if touchesEnabled {
+                s.touches.0 = primary
+                s.touches.1 = secondary
+            }
         }
         s.buttons = b
 
