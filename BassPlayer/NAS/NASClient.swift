@@ -278,7 +278,12 @@ enum Keychain {
             kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
         ]
         SecItemAdd(q as CFDictionary, nil)
+        SecretMirror.set(Data(value.utf8), for: mirrorKey(account))
     }
+
+    /// Keychain items are only visible to the signature that saved them (iloader vs SideStore),
+    /// so each value is mirrored in the app's container (`SecretMirror`).
+    private static func mirrorKey(_ account: String) -> String { "\(service)|\(account)" }
 
     static func get(_ account: String) -> String? {
         let q: [String: Any] = [
@@ -289,8 +294,11 @@ enum Keychain {
             kSecMatchLimit as String: kSecMatchLimitOne,
         ]
         var out: AnyObject?
-        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let data = out as? Data else { return nil }
-        return String(data: data, encoding: .utf8)
+        if SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let data = out as? Data {
+            SecretMirror.set(data, for: mirrorKey(account))      // migrates existing installs
+            return String(data: data, encoding: .utf8)
+        }
+        return SecretMirror.get(mirrorKey(account)).flatMap { String(data: $0, encoding: .utf8) }
     }
 
     static func delete(_ account: String) {
@@ -300,5 +308,6 @@ enum Keychain {
             kSecAttrAccount as String: account,
         ]
         SecItemDelete(q as CFDictionary)
+        SecretMirror.remove(mirrorKey(account))
     }
 }

@@ -124,6 +124,13 @@ enum RemotePlayVault {
         var out: CFTypeRef?
         if SecItemCopyMatching(query as CFDictionary, &out) == errSecSuccess, let data = out as? Data,
            let list = try? JSONDecoder().decode([PSConsole].self, from: data) {
+            SecretMirror.set(data, for: mirrorKey)               // migrates existing installs
+            return list
+        }
+        // Keychain items are only visible to the signature that saved them (iloader vs
+        // SideStore); the container copy survives either.
+        if let data = SecretMirror.get(mirrorKey),
+           let list = try? JSONDecoder().decode([PSConsole].self, from: data) {
             return list
         }
         if let data = UserDefaults.standard.data(forKey: fallbackKey),
@@ -133,8 +140,11 @@ enum RemotePlayVault {
         return []
     }
 
+    private static let mirrorKey = "remoteplay|consoles"
+
     static func save(_ consoles: [PSConsole]) {
         guard let data = try? JSONEncoder().encode(consoles) else { return }
+        SecretMirror.set(data, for: mirrorKey)
         let base: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
