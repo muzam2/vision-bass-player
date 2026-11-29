@@ -50,7 +50,9 @@ struct RootView: View {
         #endif
         .onAppear(perform: applyScreenOverride)
         .onOpenURL(perform: openLink)
+        #if os(visionOS)
         .handlesExternalEvents(preferring: Set(ExternalPlayLink.schemes), allowing: Set(ExternalPlayLink.schemes))
+        #endif
         .lookToScroll()
     }
 
