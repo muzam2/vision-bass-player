@@ -215,7 +215,18 @@ final class RemotePlayController: ObservableObject {
         let audio = RemotePlayAudio(bassLink: BassLinkHolder.shared)
         let session = ChiakiSession()
         let sink = frameSink
-        decoder.onFrame = { pb, time in sink.push(pb, time: time) }
+        // 4K upscaling (MetalFX spatial) for SDR streams; HDR keeps its native 10-bit path.
+        // MetalFX needs visionOS 1 / tvOS 27.1; without it the frame passes through untouched.
+        var upscale: (CVPixelBuffer) -> CVPixelBuffer = { $0 }
+        if settings.upscale4K, settings.codec != .h265HDR,
+           #available(visionOS 1.0, tvOS 27.1, iOS 16.0, macOS 13.0, *) {
+            let upscaler = RemotePlayUpscaler()
+            upscale = { upscaler?.upscale($0) ?? $0 }
+            DiagLog.log("4K upscaling requested; upscaler built=\(upscaler != nil)", "rp")
+        } else {
+            DiagLog.log("4K upscaling off (on=\(settings.upscale4K), codec=\(settings.codec.label))", "rp")
+        }
+        decoder.onFrame = { pb, time in sink.push(upscale(pb), time: time) }
         session.onVideo = { buf, lost, recovered in decoder.decode(buf, framesLost: lost, recovered: recovered) }
         session.onAudioFormat = { ch, rate in audio.configure(channels: ch, sampleRate: rate) }
         session.onAudio = { pcm, frames in audio.push(pcm, frames: frames) }
@@ -278,6 +289,12 @@ final class RemotePlayController: ObservableObject {
 
     func sleepConsole() {
         session?.sleepConsole()
+    }
+
+    /// Send a momentary PS-button press (for the on-screen button; visionOS reserves the
+    /// controller's own PS/Home button for its system menu).
+    func pressPS() {
+        input.pulsePS()
     }
 
     func requestKeyframe() {

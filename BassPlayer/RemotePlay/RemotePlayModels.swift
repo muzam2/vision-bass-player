@@ -49,6 +49,26 @@ struct RemotePlaySettings: Codable, Equatable {
     var dualSenseEffects = true
     /// Gyro and accelerometer from the controller (games that use motion aiming).
     var motion = false
+    /// Upscale the decoded frame to 4K with MetalFX spatial upscaling (SDR streams only).
+    var upscale4K = true
+}
+
+extension RemotePlaySettings {
+    /// Lenient decode: a settings blob saved by an older build is missing newer keys, and the
+    /// synthesised decoder would throw on them (wiping every saved choice). Fill any missing key
+    /// from the default instead, so adding a field never resets the others.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        var s = RemotePlaySettings()
+        s.resolution = try c.decodeIfPresent(Resolution.self, forKey: .resolution) ?? s.resolution
+        s.fps60 = try c.decodeIfPresent(Bool.self, forKey: .fps60) ?? s.fps60
+        s.codec = try c.decodeIfPresent(Codec.self, forKey: .codec) ?? s.codec
+        s.bitrateKbps = try c.decodeIfPresent(Int.self, forKey: .bitrateKbps) ?? s.bitrateKbps
+        s.dualSenseEffects = try c.decodeIfPresent(Bool.self, forKey: .dualSenseEffects) ?? s.dualSenseEffects
+        s.motion = try c.decodeIfPresent(Bool.self, forKey: .motion) ?? s.motion
+        s.upscale4K = try c.decodeIfPresent(Bool.self, forKey: .upscale4K) ?? s.upscale4K
+        self = s
+    }
 }
 
 /// The 8-byte account ID in the forms people have it: base64 (what the get-pin payload and

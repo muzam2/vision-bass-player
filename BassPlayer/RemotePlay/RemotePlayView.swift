@@ -141,6 +141,7 @@ struct RemotePlayView: View {
                 Text("Automatic").tag(0)
                 ForEach([10_000, 15_000, 20_000, 30_000, 40_000], id: \.self) { Text("\($0 / 1000) Mbit/s").tag($0) }
             }
+            Toggle("4K upscaling (MetalFX)", isOn: $rp.settings.upscale4K)
             Toggle("Adaptive triggers (DualSense)", isOn: $rp.settings.dualSenseEffects)
             Toggle("Motion controls", isOn: $rp.settings.motion)
         } header: {

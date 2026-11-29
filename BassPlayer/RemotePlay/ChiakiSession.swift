@@ -150,6 +150,8 @@ final class ChiakiSession {
     var onVideo: ((UnsafeBufferPointer<UInt8>, _ framesLost: Int32, _ recovered: Bool) -> Bool)?
     var onAudioFormat: ((_ channels: Int, _ rate: Double) -> Void)?
     var onAudio: ((UnsafeBufferPointer<Int16>, _ frames: Int) -> Void)?
+    /// Set from chiaki's audio-format callback (before the first frame, on the same thread).
+    private var audioChannels = 2
     var onEvent: ((Event) -> Void)?
 
     private var handle: OpaquePointer?
@@ -192,12 +194,15 @@ final class ChiakiSession {
         cb.audio_format = { channels, rate, user in
             guard let user else { return }
             let me = Unmanaged<ChiakiSession>.fromOpaque(user).takeUnretainedValue()
+            me.audioChannels = max(1, Int(channels))
             me.onAudioFormat?(Int(channels), Double(rate))
         }
         cb.audio = { pcm, frames, user in
             guard let user, let pcm else { return }
             let me = Unmanaged<ChiakiSession>.fromOpaque(user).takeUnretainedValue()
-            me.onAudio?(UnsafeBufferPointer(start: pcm, count: frames), frames)
+            // chiaki's count is frames per channel (opus_decode's return value); the buffer holds
+            // frames × channels interleaved samples. Wrapping only `frames` dropped half the audio.
+            me.onAudio?(UnsafeBufferPointer(start: pcm, count: frames * me.audioChannels), frames)
         }
         cb.haptics = nil
         cb.event = { ev, user in

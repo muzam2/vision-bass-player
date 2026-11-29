@@ -112,6 +112,8 @@ struct RemotePlayStreamView: View {
             } label: { Label("Cinema", systemImage: "rectangle.inset.filled.on.rectangle") }
                 .disabled(rp.state != .streaming || immersive.isOpen)
             #endif
+            Button { rp.pressPS() } label: { Label("PS", systemImage: "house.fill") }
+                .disabled(rp.state != .streaming)
             Button { showStats.toggle() } label: { Label("Stats", systemImage: "chart.bar") }
             Button { rp.sleepConsole() } label: { Label("Rest mode", systemImage: "moon.fill") }
                 .disabled(rp.state != .streaming)

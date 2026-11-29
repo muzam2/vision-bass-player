@@ -127,6 +127,7 @@ final class RemotePlayInput {
             on(ds.touchpadButton.isPressed, Int(RP_BUTTON_TOUCHPAD))
             s.touches.0 = touch(0, ds.touchpadPrimary)
             s.touches.1 = touch(1, ds.touchpadSecondary)
+            logTouchpad(click: ds.touchpadButton, primary: s.touches.0)
         }
         s.buttons = b
 
@@ -152,8 +153,49 @@ final class RemotePlayInput {
         session.setController(&s)
     }
 
+    /// Momentary PS-button press, for the on-screen button. visionOS keeps the controller's
+    /// own PS/Home button for its system menu, so the UI needs a way to reach the PS5. Sends a
+    /// neutral state with only PS held, then releases it; the next real controller event (if any)
+    /// restores the full state.
+    func pulsePS() {
+        queue.async { [weak self] in
+            self?.sendButtonsOnly(UInt32(RP_BUTTON_PS))
+        }
+        queue.asyncAfter(deadline: .now() + 0.12) { [weak self] in
+            self?.sendButtonsOnly(0)
+        }
+    }
+
+    private func sendButtonsOnly(_ buttons: UInt32) {
+        guard let session else { return }
+        var s = rp_controller_state()        // zero = neutral sticks (0) and triggers (0)
+        s.buttons = buttons
+        s.orient_w = 1
+        s.accel_y = 1
+        s.touches.0 = rp_touch(x: 0, y: 0, id: -1)
+        s.touches.1 = rp_touch(x: 0, y: 0, id: -1)
+        session.setController(&s)
+    }
+
     private func axis(_ v: Float) -> Int16 {
         Int16(max(-32767, min(32767, (v * 32767).rounded())))
+    }
+
+    /// Diagnostics for phantom touchpad presses: log each click and each new touch (transitions
+    /// only, so a resting thumb doesn't flood the log).
+    private var lastTouchpadClick = false
+    private var lastTouchID: Int8 = -1
+    private func logTouchpad(click: GCControllerButtonInput, primary t: rp_touch) {
+        if click.isPressed != lastTouchpadClick {
+            lastTouchpadClick = click.isPressed
+            DiagLog.log(String(format: "touchpad click %@ (value %.2f) touch id %d at %d,%d",
+                               click.isPressed ? "DOWN" : "up", click.value, Int(t.id), Int(t.x), Int(t.y)), "rp")
+        }
+        if t.id != lastTouchID {
+            if t.id >= 0 { DiagLog.log("touchpad touch \(t.id) down at \(t.x),\(t.y)", "rp") }
+            else { DiagLog.log("touchpad touch \(lastTouchID) up", "rp") }
+            lastTouchID = t.id
+        }
     }
 
     /// DualSense touchpad: GameController gives -1…1 per axis (y up) and 0,0 when untouched.
