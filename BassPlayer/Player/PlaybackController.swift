@@ -130,6 +130,11 @@ final class PlaybackController: ObservableObject {
         session?.stop()
         coordinator.playerLayer?.pause()
         coordinator.playerLayer = nil
+        // The subtitle list is only reset when the URL changes (so it survives the window being
+        // re-created after the cinema). Playing the same file again then kept the stopped
+        // player's tracks, the menu picked those, and no cues ever appeared. Stopping ends the
+        // session, so start the next one from an empty list.
+        coordinator.subtitleModel.url = nil
         sessionSink = nil
         session = nil
         item = nil
