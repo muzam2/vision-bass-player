@@ -136,9 +136,11 @@ struct NuvioRow: Identifiable {
     var addonName: String
     var catalog: NuvioAddon.Catalog
     var items: [NuvioMeta]
+    /// Search results: the catalogue's own name ("Popular") would mislead.
+    var isSearch = false
     var title: String {
         let kind = catalog.type == "movie" ? "Films" : catalog.type == "series" ? "Series" : catalog.type.capitalized
-        return "\(catalog.name) · \(kind)"
+        return isSearch ? kind : "\(catalog.name) · \(kind)"
     }
 }
 
@@ -277,7 +279,7 @@ final class NuvioClient: ObservableObject {
                 group.addTask { [weak self] in
                     guard let self else { return (i, nil) }
                     let items = (try? await self.catalog(pair.0, pair.1, extra: "search=\(Self.enc(q))")) ?? []
-                    return (i, items.isEmpty ? nil : NuvioRow(addonID: pair.0.id, addonName: pair.0.name, catalog: pair.1, items: items))
+                    return (i, items.isEmpty ? nil : NuvioRow(addonID: pair.0.id, addonName: pair.0.name, catalog: pair.1, items: items, isSearch: true))
                 }
             }
             for await (i, row) in group { if let row { result[i] = row } }
