@@ -17,14 +17,13 @@ final class RemotePlayAudio {
     private(set) var sampleRate: Double = 48_000
 
     /// Jitter buffer: start playing at `startMs`, trim back to `trimToMs` above `maxMs`.
-    /// Deep enough to absorb the headset's ~10 ms IO quantum and the mixer tap's 512-frame
-    /// pulls without starving (shallower values underran ~7x/s on device).
-    var startMs: Double = 160
-    var maxMs: Double = 450
-    var trimToMs: Double = 260
+    /// Covers the headset's ~10 ms IO quantum, the mixer tap's 512-frame pulls and Wi-Fi jitter.
+    var startMs: Double = 80
+    var maxMs: Double = 240
+    var trimToMs: Double = 120
     /// After an underrun, resume once this much is buffered again (less than `startMs`, so the
-    /// gap is short) — but enough to ride out the next delivery burst.
-    var resumeMs: Double = 110
+    /// gap is short).
+    var resumeMs: Double = 50
 
     init(bassLink: BassLink?) {
         self.bassLink = bassLink
