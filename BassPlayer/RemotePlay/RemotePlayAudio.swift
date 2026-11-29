@@ -19,9 +19,12 @@ final class RemotePlayAudio {
     /// Jitter buffer: start playing at `startMs`, trim back to `trimToMs` above `maxMs`.
     /// Deep enough to absorb the headset's ~10 ms IO quantum and the mixer tap's 512-frame
     /// pulls without starving (shallower values underran ~7x/s on device).
-    var startMs: Double = 100
-    var maxMs: Double = 400
-    var trimToMs: Double = 150
+    var startMs: Double = 160
+    var maxMs: Double = 450
+    var trimToMs: Double = 260
+    /// After an underrun, resume once this much is buffered again (less than `startMs`, so the
+    /// gap is short) — but enough to ride out the next delivery burst.
+    var resumeMs: Double = 110
 
     init(bassLink: BassLink?) {
         self.bassLink = bassLink
@@ -44,6 +47,7 @@ final class RemotePlayAudio {
         ring.reset(capacity: Int(rate) * ch)   // one second
         ring.channels = ch
         ring.startThreshold = Int(rate * startMs / 1000) * ch
+        ring.resumeThreshold = Int(rate * resumeMs / 1000) * ch
         ring.maxFill = Int(rate * maxMs / 1000) * ch
         ring.trimTo = Int(rate * trimToMs / 1000) * ch
 
@@ -114,15 +118,17 @@ private final class PCMRing: @unchecked Sendable {
     private var playing = false
     var channels = 2
     var startThreshold = 0
+    var resumeThreshold = 0
     var maxFill = 0
     var trimTo = 0
+    private var startedOnce = false
     private(set) var underruns = 0
     private(set) var trims = 0
 
     func reset(capacity: Int) {
         lock.lock()
         buf = [Float](repeating: 0, count: max(1, capacity))
-        readIndex = 0; writeIndex = 0; count = 0; playing = false
+        readIndex = 0; writeIndex = 0; count = 0; playing = false; startedOnce = false
         lock.unlock()
     }
 
@@ -149,7 +155,8 @@ private final class PCMRing: @unchecked Sendable {
             count -= drop
             trims += 1
         }
-        if !playing, count >= startThreshold { playing = true }
+        let arm = startedOnce ? max(1, resumeThreshold) : startThreshold
+        if !playing, count >= arm { playing = true; startedOnce = true }
     }
 
     func read(into abl: UnsafeMutableAudioBufferListPointer, frames: Int) {
@@ -175,7 +182,7 @@ private final class PCMRing: @unchecked Sendable {
         }
         if playing && n < frames {
             underruns += 1
-            playing = count >= startThreshold   // refill before playing again
+            playing = count >= max(1, resumeThreshold)   // short refill before playing again
         }
     }
 }

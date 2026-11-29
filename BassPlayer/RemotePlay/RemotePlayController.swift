@@ -222,6 +222,9 @@ final class RemotePlayController: ObservableObject {
            #available(visionOS 1.0, tvOS 27.1, iOS 16.0, macOS 13.0, *) {
             let upscaler = RemotePlayUpscaler()
             upscale = { upscaler?.upscale($0) ?? $0 }
+            DiagLog.log("4K upscaling requested; upscaler built=\(upscaler != nil)", "rp")
+        } else {
+            DiagLog.log("4K upscaling off (on=\(settings.upscale4K), codec=\(settings.codec.label))", "rp")
         }
         decoder.onFrame = { pb, time in sink.push(upscale(pb), time: time) }
         session.onVideo = { buf, lost, recovered in decoder.decode(buf, framesLost: lost, recovered: recovered) }

@@ -27,6 +27,7 @@ final class RemotePlayUpscaler {
     private var inW = 0, inH = 0, outW = 0, outH = 0
     private let targetHeight: Int
     private var warned = false
+    private var warnedFormat = false
 
     init?(targetHeight: Int = 2160) {
         guard let device = MTLCreateSystemDefaultDevice(),
@@ -50,7 +51,16 @@ final class RemotePlayUpscaler {
 
     /// Returns a 4K BGRA pixel buffer, or nil to fall back to the native frame.
     func upscale(_ src: CVPixelBuffer) -> CVPixelBuffer? {
-        guard isUpscalable(src) else { return nil }
+        guard isUpscalable(src) else {
+            if !warnedFormat {
+                let f = CVPixelBufferGetPixelFormatType(src)
+                let c = String(bytes: [UInt8((f >> 24) & 0xff), UInt8((f >> 16) & 0xff),
+                                       UInt8((f >> 8) & 0xff), UInt8(f & 0xff)], encoding: .ascii) ?? "?"
+                DiagLog.log("4K upscaling skipped: pixel format '\(c)' not 8-bit 4:2:0", "rp")
+                warnedFormat = true
+            }
+            return nil
+        }
         let w = CVPixelBufferGetWidth(src)
         let h = CVPixelBufferGetHeight(src)
         guard w > 0, h > 0, h < targetHeight else { return nil }   // already >= target: leave it
