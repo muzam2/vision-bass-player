@@ -219,6 +219,7 @@ final class RemotePlayController: ObservableObject {
         // same pass. With upscaling off or unavailable the picture controls still apply, at
         // native resolution. MetalFX needs visionOS 1 / tvOS 27.1.
         var upscale: (CVPixelBuffer) -> CVPixelBuffer? = { _ in nil }
+        #if canImport(MetalFX)
         if settings.upscale4K, #available(visionOS 1.0, tvOS 27.1, iOS 16.0, macOS 13.0, *) {
             let upscaler = RemotePlayUpscaler()
             upscale = { upscaler?.upscale($0) }
@@ -226,6 +227,9 @@ final class RemotePlayController: ObservableObject {
         } else {
             DiagLog.log("4K upscaling off (on=\(settings.upscale4K))", "rp")
         }
+        #else
+        DiagLog.log("4K upscaling unavailable (no MetalFX in this SDK)", "rp")
+        #endif
         let picture = PictureProcessor(label: "remote play")
         decoder.onFrame = { pb, time in
             let frame = upscale(pb) ?? picture.process(pb, PictureAdjustments.shared.current) ?? pb

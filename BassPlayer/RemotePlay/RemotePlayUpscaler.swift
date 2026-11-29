@@ -1,3 +1,6 @@
+// MetalFX isn't in the simulator SDKs: the upscaler exists on devices only (the UI-screenshot
+// workflow builds for the simulator).
+#if canImport(MetalFX)
 import CoreImage
 import CoreVideo
 import Metal
@@ -192,3 +195,4 @@ final class RemotePlayUpscaler {
         return device.makeTexture(descriptor: desc, iosurface: surface, plane: 0)
     }
 }
+#endif
