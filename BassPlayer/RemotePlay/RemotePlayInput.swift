@@ -127,6 +127,7 @@ final class RemotePlayInput {
             on(ds.touchpadButton.isPressed, Int(RP_BUTTON_TOUCHPAD))
             s.touches.0 = touch(0, ds.touchpadPrimary)
             s.touches.1 = touch(1, ds.touchpadSecondary)
+            logTouchpad(click: ds.touchpadButton, primary: s.touches.0)
         }
         s.buttons = b
 
@@ -178,6 +179,23 @@ final class RemotePlayInput {
 
     private func axis(_ v: Float) -> Int16 {
         Int16(max(-32767, min(32767, (v * 32767).rounded())))
+    }
+
+    /// Diagnostics for phantom touchpad presses: log each click and each new touch (transitions
+    /// only, so a resting thumb doesn't flood the log).
+    private var lastTouchpadClick = false
+    private var lastTouchID: Int8 = -1
+    private func logTouchpad(click: GCControllerButtonInput, primary t: rp_touch) {
+        if click.isPressed != lastTouchpadClick {
+            lastTouchpadClick = click.isPressed
+            DiagLog.log(String(format: "touchpad click %@ (value %.2f) touch id %d at %d,%d",
+                               click.isPressed ? "DOWN" : "up", click.value, Int(t.id), Int(t.x), Int(t.y)), "rp")
+        }
+        if t.id != lastTouchID {
+            if t.id >= 0 { DiagLog.log("touchpad touch \(t.id) down at \(t.x),\(t.y)", "rp") }
+            else { DiagLog.log("touchpad touch \(lastTouchID) up", "rp") }
+            lastTouchID = t.id
+        }
     }
 
     /// DualSense touchpad: GameController gives -1…1 per axis (y up) and 0,0 when untouched.
