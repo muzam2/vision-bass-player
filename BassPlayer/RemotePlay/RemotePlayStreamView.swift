@@ -120,6 +120,7 @@ struct RemotePlayStreamView: View {
                 #if os(visionOS)
                 .popover(isPresented: $showPicture) { PictureAdjustmentPanel().frame(width: 440).padding(24) }
                 #endif
+            BassLevelMenu()
             Button { showStats.toggle() } label: { Label("Stats", systemImage: "chart.bar") }
             Button { rp.sleepConsole() } label: { Label("Rest mode", systemImage: "moon.fill") }
                 .disabled(rp.state != .streaming)

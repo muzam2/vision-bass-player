@@ -160,6 +160,11 @@ If nothing: see Troubleshooting at the bottom.
 
 ---
 
+**Sub level while watching:** the speaker button on the player's control bar (also in the
+cinema and on the Remote Play strip) sets the sub from −12 to +12 dB, or mutes it, and
+takes effect at once. It is saved, and also under Settings → Subwoofer receiver. Above
+0 dB very loud passages can clip; turn the sub amp up instead if you need much more.
+
 ## 8. Tuning the timing (the bit that matters)
 
 Bass that arrives late feels wrong even when you can't hear why. Two knobs in Settings →

@@ -58,6 +58,18 @@ final class BassLink: NSObject, ObservableObject {
     /// Extra delay the receiver adds before playing, to line the bass up with the picture.
     @Published var extraDelayMs: Int = 0 { didSet { pushConfig() } }
     @Published var muted = false { didSet { pushConfig() } }
+    /// Sub level in dB (0 = as mixed). Applied in the app, before the packets go out, so it
+    /// needs no receiver change; above 0 loud passages can clip.
+    @Published var levelDb: Double = 0 {
+        didSet {
+            BassLevel.linear = Float(pow(10, levelDb / 20))
+            UserDefaults.standard.set(levelDb, forKey: "bass.levelDb")
+        }
+    }
+    static let levelSteps: [Double] = Array(stride(from: -12.0, through: 12.0, by: 2.0))
+    static func levelLabel(_ db: Double) -> String {
+        db == 0 ? "0 dB (as mixed)" : String(format: "%+.0f dB", db)
+    }
 
     private var central: CBCentralManager!
     private var peripheral: CBPeripheral?
@@ -91,6 +103,8 @@ final class BassLink: NSObject, ObservableObject {
 
     override init() {
         super.init()
+        levelDb = UserDefaults.standard.double(forKey: "bass.levelDb")
+        BassLevel.linear = Float(pow(10, levelDb / 20))   // observers don't run in init
         central = CBCentralManager(delegate: self, queue: queue, options: [CBCentralManagerOptionShowPowerAlertKey: true])
     }
 

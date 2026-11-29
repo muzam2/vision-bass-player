@@ -207,6 +207,9 @@ struct SettingsView: View {
                 Button("Disconnect") { bassLink.stop() }.disabled(bassLink.state == .off)
             }
             Toggle("Mute sub", isOn: $bassLink.muted)
+            Picker("Sub level", selection: $bassLink.levelDb) {
+                ForEach(BassLink.levelSteps, id: \.self) { Text(BassLink.levelLabel($0)).tag($0) }
+            }
             #if os(tvOS)
             AdjustRow(title: "Receiver delay", value: bassLink.extraDelayMs, unit: "ms",
                       minus: { bassLink.extraDelayMs = max(0, bassLink.extraDelayMs - 10) },
