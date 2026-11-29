@@ -160,6 +160,11 @@ If nothing: see Troubleshooting at the bottom.
 
 ---
 
+**Sub level while watching:** the speaker button on the player's control bar (also in the
+cinema and on the Remote Play strip) sets the sub from −12 to +12 dB, or mutes it, and
+takes effect at once. It is saved, and also under Settings → Subwoofer receiver. Above
+0 dB very loud passages can clip; turn the sub amp up instead if you need much more.
+
 ## 8. Tuning the timing (the bit that matters)
 
 Bass that arrives late feels wrong even when you can't hear why. Two knobs in Settings →
@@ -333,9 +338,58 @@ in the app; game sound goes to the sub like a film's.
   and the audio buffer.
 - If the controller does nothing, look at the stream window (or open the cinema) so the
   app has focus; the system uses the controller for its own menus otherwise.
+- The controller's own **PS** button opens the Vision Pro's menu (visionOS keeps it). Use the
+  **PS** button on the stream's control strip, or on the cinema panel, to reach the console's
+  home screen.
+- **4K upscaling (MetalFX)** in the stream settings sharpens the 1080p stream to 4K with
+  Apple's MetalFX upscaler, SDR and HDR. It takes effect on the next connect; turn it off if
+  the headset runs hot.
 
 Game bass reaches the sub about 100 ms after the picture (games can't be delayed the way
 films are). Turn the sub down for fast games if that bothers you.
+
+## 10f. Picture adjustment
+
+**Settings → Picture adjustment** has brightness, contrast, saturation, gamma and sharpness.
+The same settings apply to films and Remote Play, in the window and on the cinema screen, SDR
+and HDR, and changes show straight away. You can also reach them from **Picture** on the
+Remote Play strip, **Picture adjustment** on the cinema panel, and the cinema's screen
+settings. Gamma above 1 darkens the mid-tones; below 1 lifts them. **Reset picture** puts
+everything back; at the neutral values no processing happens at all.
+
+Not covered: Dolby Vision profile 5 films and software-decoded formats (drawn by the app's
+own Metal shader).
+
+**4K upscaling for films and YouTube** (Settings → Picture, off by default) sharpens anything
+below 4K in the film player with Apple's MetalFX upscaler, keeping the film's shape (a 2.39:1
+film goes to 3840×1608); 4K sources are left alone. It costs GPU time and memory on every
+frame — turn it off if the headset runs warm. Remote Play has its own switch.
+
+## 10g. Nuvio
+
+The **Nuvio** tab works like [Nuvio](https://github.com/tapframe/NuvioMobile) itself: it is
+a front end for Stremio addons.
+
+1. **Addons** (top right) → paste an addon's link and **Install addon**. In Nuvio the links
+   are under Settings → Addons; configurable addons (AIOStreams, Torrentio, debrid addons)
+   show theirs on their configure page, and `stremio://` install links work too. Cinemeta
+   (titles and search) is there from the start; you need at least one **stream** addon.
+2. The tab shows each addon's catalogues as rows; search covers every addon that can search.
+3. Open a film (streams are listed under it) or a series (pick a season and an episode).
+   Streams are grouped by addon; tap one and it plays in Bass Player, with the sub.
+
+Bass Player plays direct links (debrid, Usenet, HTTP). For **torrent** results, set up
+**Debrid** in the Addons sheet: pick Real-Debrid, TorBox or Premiumize and paste your API
+key (kept in the Keychain; **Save and check** tests it). Tapping a torrent stream then asks
+that service for a direct link to the file (the episode's file, for season packs) and plays
+it — nothing is downloaded or shared from the headset. Torrents the service hasn't cached
+say so; pick another stream. Without debrid, torrent streams are greyed out. Resume and Continue Watching follow the title, not the link,
+and fetch a fresh link from the same addon when you come back. Nuvio's own account (synced
+addons and library) lives on Nuvio's private server, so addons are added here by link.
+
+The Nuvio app can also hand a stream over: in its player settings choose the external player
+**Outplayer** (Bass Player answers to it; VidHub works too but sends no title). Anything else
+can use `bassplayer://play?url=<stream>&title=<name>&sub=<subtitle url>`.
 
 ## 11. Troubleshooting
 

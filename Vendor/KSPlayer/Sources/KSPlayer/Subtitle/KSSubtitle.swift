@@ -380,7 +380,12 @@ open class SubtitleModel: ObservableObject {
                 subtitleInfos.append(contentsOf: dataSouce.infos)
             }
         } else {
-            subtitleInfos.append(contentsOf: dataSouce.infos)
+            // Bass Player patch: replace entries with the same ID instead of adding duplicates
+            // (a new player's tracks behind a stale player's, same IDs, and the menu chose the
+            // stale ones).
+            let new = dataSouce.infos
+            subtitleInfos.removeAll { old in new.contains { $0.subtitleID == old.subtitleID } }
+            subtitleInfos.append(contentsOf: new)
         }
     }
 }

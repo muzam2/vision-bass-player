@@ -21,6 +21,7 @@ struct RootView: View {
             Tab(value: AppTab.home) { HomeView() } label: { tabLabel(.home) }
             Tab(value: AppTab.jellyfin) { LibraryGridView(source: .jellyfin) } label: { tabLabel(.jellyfin) }
             Tab(value: AppTab.plex) { LibraryGridView(source: .plex) } label: { tabLabel(.plex) }
+            Tab(value: AppTab.nuvio) { NuvioView() } label: { tabLabel(.nuvio) }
             Tab(value: AppTab.youtube) { YouTubeView() } label: { tabLabel(.youtube) }
             Tab(value: AppTab.nas) { NASBrowserView() } label: { tabLabel(.nas) }
             Tab(value: AppTab.playstation) { RemotePlayView() } label: { tabLabel(.playstation) }
@@ -49,7 +50,22 @@ struct RootView: View {
         }
         #endif
         .onAppear(perform: applyScreenOverride)
+        .onOpenURL(perform: openLink)
+        #if os(visionOS)
+        .handlesExternalEvents(preferring: Set(ExternalPlayLink.schemes), allowing: Set(ExternalPlayLink.schemes))
+        #endif
         .lookToScroll()
+    }
+
+    /// A stream handed over by another app (Nuvio's "Outplayer" choice, or bassplayer://).
+    /// Only the scheme and host are logged: debrid links carry access tokens.
+    private func openLink(_ url: URL) {
+        guard let item = ExternalPlayLink.item(from: url) else {
+            DiagLog.log("ignored link \(url.scheme ?? "?")://\(url.host ?? "")", "playback")
+            return
+        }
+        DiagLog.log("link from \(url.scheme ?? "?"): \(item.title) (\(item.directURL?.host ?? "?"))", "playback")
+        library.play(item)
     }
 
     private func tabLabel(_ tab: AppTab) -> some View {

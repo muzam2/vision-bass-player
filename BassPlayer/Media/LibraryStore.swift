@@ -11,7 +11,7 @@ enum PlayerBackend: String, CaseIterable, Identifiable {
 
 /// Top-level destinations of the app (tab bar / sidebar).
 enum AppTab: String, CaseIterable, Identifiable {
-    case home, jellyfin, plex, youtube, nas, playstation, settings
+    case home, jellyfin, plex, nuvio, youtube, nas, playstation, settings
     var id: String { rawValue }
 
     var title: String {
@@ -19,6 +19,7 @@ enum AppTab: String, CaseIterable, Identifiable {
         case .home: return "Home"
         case .jellyfin: return "Jellyfin"
         case .plex: return "Plex"
+        case .nuvio: return "Nuvio"
         case .youtube: return "YouTube"
         case .nas: return "NAS"
         case .playstation: return "PlayStation"
@@ -31,6 +32,7 @@ enum AppTab: String, CaseIterable, Identifiable {
         case .home: return "house.fill"
         case .jellyfin: return "film.stack"
         case .plex: return "play.rectangle.on.rectangle.fill"
+        case .nuvio: return "popcorn.fill"
         case .youtube: return "play.tv.fill"
         case .nas: return "externaldrive.connected.to.line.below.fill"
         case .playstation: return "gamecontroller.fill"
@@ -42,6 +44,7 @@ enum AppTab: String, CaseIterable, Identifiable {
         switch self {
         case .jellyfin: return .jellyfin
         case .plex: return .plex
+        case .nuvio: return .nuvio
         case .youtube: return .youtube
         case .nas: return .nas
         default: return nil
@@ -54,6 +57,7 @@ enum AppTab: String, CaseIterable, Identifiable {
         case .plex: self = .plex
         case .youtube: self = .youtube
         case .nas: self = .nas
+        case .nuvio: self = .nuvio
         }
     }
 }
@@ -65,6 +69,7 @@ final class LibraryStore: ObservableObject {
     let plex: PlexClient
     let youtube: YouTubeClient
     let nas: NASClient
+    let nuvio: NuvioClient
     /// The one running playback (player + bass pipeline), shared by the player window and the
     /// cinema screen so the window can close while the film keeps playing.
     let playback = PlaybackController()
@@ -86,11 +91,12 @@ final class LibraryStore: ObservableObject {
     @Published var sleepTimerEnd: Date?
     @Published private(set) var recents: [MediaItem] = []
 
-    init(jellyfin: JellyfinClient, plex: PlexClient, youtube: YouTubeClient, nas: NASClient) {
+    init(jellyfin: JellyfinClient, plex: PlexClient, youtube: YouTubeClient, nas: NASClient, nuvio: NuvioClient) {
         self.jellyfin = jellyfin
         self.plex = plex
         self.youtube = youtube
         self.nas = nas
+        self.nuvio = nuvio
         selectedSource = MediaSource(rawValue: defaults.string(forKey: "lib.source") ?? "") ?? .jellyfin
         selectedTab = AppTab(rawValue: defaults.string(forKey: "lib.tab") ?? "") ?? .home
         backend = PlayerBackend(rawValue: defaults.string(forKey: "lib.backend") ?? "") ?? .ffmpeg
@@ -103,6 +109,7 @@ final class LibraryStore: ObservableObject {
         plex.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &cancellables)
         youtube.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &cancellables)
         nas.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &cancellables)
+        nuvio.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &cancellables)
         playback.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &cancellables)
     }
 
@@ -114,6 +121,7 @@ final class LibraryStore: ObservableObject {
         case .plex: return plex.isSignedIn && plex.hasServer
         case .youtube: return true
         case .nas: return true
+        case .nuvio: return true
         }
     }
 
@@ -123,6 +131,7 @@ final class LibraryStore: ObservableObject {
         case .plex: return plex.isBusy
         case .youtube: return youtube.isBusy
         case .nas: return false
+        case .nuvio: return nuvio.isBusy
         }
     }
 
@@ -132,6 +141,7 @@ final class LibraryStore: ObservableObject {
         case .plex: return plex.errorMessage
         case .youtube: return youtube.errorMessage
         case .nas: return nas.errorMessage
+        case .nuvio: return nuvio.errorMessage
         }
     }
 
@@ -142,6 +152,7 @@ final class LibraryStore: ObservableObject {
         case .plex: return plex.items
         case .youtube: return youtube.items
         case .nas: return []          // NAS has its own folder browser
+        case .nuvio: return []        // Nuvio has its own catalogue screens
         }
     }
 
@@ -151,6 +162,7 @@ final class LibraryStore: ObservableObject {
         case .plex: await plex.loadLibrary()
         case .youtube: await youtube.loadLibrary()
         case .nas: break
+        case .nuvio: await nuvio.loadRows()
         }
     }
 
@@ -166,6 +178,9 @@ final class LibraryStore: ObservableObject {
             return "No account needed"
         case .nas:
             return nas.shares.isEmpty ? "No shares added" : "\(nas.shares.count) share\(nas.shares.count == 1 ? "" : "s")"
+        case .nuvio:
+            let n = nuvio.addons.count
+            return "\(n) addon\(n == 1 ? "" : "s")" + (nuvio.hasStreamAddon ? "" : " · add a stream addon")
         }
     }
 
@@ -267,6 +282,8 @@ final class LibraryStore: ObservableObject {
             // hours and a local playlist file that is gone after a relaunch, so playing it from
             // Home failed silently until this re-resolved every time.
             return try await youtube.resolve(item)
+        case .nuvio:
+            return await nuvio.resolve(item)
         default:
             return item
         }
@@ -377,7 +394,7 @@ final class LibraryStore: ObservableObject {
     /// MV-HEVC needs AVPlayer (FFmpeg 6.1 decodes only the base view); everything else honours the setting.
     func effectiveBackend(for item: MediaItem) -> PlayerBackend {
         if effectiveStereo(for: item) == .mvHEVC { return .avplayer }
-        if item.source == .nas { return .ffmpeg }          // smb:// and basic-auth URLs need FFmpeg
+        if item.source == .nas || item.source == .nuvio { return .ffmpeg }   // smb://, basic auth, addon streams
         return backend
     }
 }

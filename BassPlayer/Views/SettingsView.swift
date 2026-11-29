@@ -18,12 +18,14 @@ struct SettingsView: View {
     @State private var diagShow = false
     @State private var diagStatus: String?
     @State private var diagBusy = false
+    @ObservedObject private var picture = PictureAdjustments.shared
 
     var body: some View {
         NavigationStack {
             ScrollViewReader { proxy in
                 Form {
                     playback
+                    pictureSection
                     jellyfinSection
                     plexSection
                     youtubeSection
@@ -52,6 +54,25 @@ struct SettingsView: View {
     }
 
     // MARK: Sections
+
+    private var pictureSection: some View {
+        Section {
+            NavigationLink {
+                PictureAdjustmentView()
+            } label: {
+                LabeledContent {
+                    Text(picture.values.isNeutral ? "Off" : "On")
+                } label: {
+                    Label("Picture adjustment", systemImage: "slider.horizontal.3")
+                }
+            }
+            Toggle("4K upscaling for films and YouTube (MetalFX)", isOn: $picture.upscaleFilms)
+        } header: {
+            Label("Picture", systemImage: "photo.tv")
+        } footer: {
+            Text("Brightness, contrast, saturation, gamma and sharpness for films and Remote Play. 4K upscaling sharpens anything below 4K in the film player (Remote Play has its own switch); it costs GPU time and memory, so leave it off if the headset runs warm.")
+        }
+    }
 
     private var playback: some View {
         Section {
@@ -187,6 +208,9 @@ struct SettingsView: View {
                 Button("Disconnect") { bassLink.stop() }.disabled(bassLink.state == .off)
             }
             Toggle("Mute sub", isOn: $bassLink.muted)
+            Picker("Sub level", selection: $bassLink.levelDb) {
+                ForEach(BassLink.levelSteps, id: \.self) { Text(BassLink.levelLabel($0)).tag($0) }
+            }
             #if os(tvOS)
             AdjustRow(title: "Receiver delay", value: bassLink.extraDelayMs, unit: "ms",
                       minus: { bassLink.extraDelayMs = max(0, bassLink.extraDelayMs - 10) },

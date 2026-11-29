@@ -1,6 +1,13 @@
 import Foundation
 import AVFoundation
 
+/// The user's sub level (Settings → Subwoofer, and the player's sub-level menu), as a linear
+/// factor. Written on the main thread, read on the audio thread of every extractor (films,
+/// YouTube, Remote Play), so it changes mid-film; a Float store is atomic on arm64.
+enum BassLevel {
+    nonisolated(unsafe) static var linear: Float = 1
+}
+
 /// Turns the film's full-rate audio into a tiny low-frequency stream for the subwoofer.
 ///
 /// Pipeline (runs on the audio render thread, so no allocation in `process`):
@@ -126,7 +133,7 @@ final class BassExtractor {
         decimPhase += decimStep
         if decimPhase >= 1 {
             decimPhase -= 1
-            let scaled = max(-1, min(1, y * gain))
+            let scaled = max(-1, min(1, y * gain * BassLevel.linear))
             emit(Int16(scaled * 32767))
         }
     }

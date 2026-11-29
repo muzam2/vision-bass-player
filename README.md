@@ -105,8 +105,16 @@ See **docs/SETUP-GUIDE.md** for the step-by-step setup.
 - **Comfort & playback:** recentre on your current head pose (ARKit device anchor; use it
   lying down), screen placement remembered, resume where you left off with progress synced to
   Jellyfin (Continue Watching) and Plex (On Deck), external subtitles from both servers,
-  picture controls and HDR boost on the cinema screen, room dimming, autoplay next, sleep
-  timer, recent items.
+  room dimming, autoplay next, sleep timer, recent items.
+- **Picture adjustment:** brightness, contrast, saturation, gamma and sharpness (Settings →
+  Picture adjustment), one set for films and Remote Play, in the window and the cinema, SDR
+  and HDR. Neutral settings cost nothing.
+- **Nuvio:** a Nuvio tab, like Plex's: install Stremio addons by link (the same ones Nuvio
+  uses), browse their catalogues, search, open a film or series, pick a stream from any addon
+  and it plays here with the sub. Torrent results play through your debrid service
+  (Real-Debrid, TorBox or Premiumize, API key in the Keychain), as in Nuvio. Continue Watching
+  fetches a fresh link when a debrid link has expired. The Nuvio app itself can also hand streams over (choose **Outplayer** as its external
+  player); `bassplayer://play?url=…&title=…` works from anything else.
 - **Two devices, one sub:** receiver accepts both and follows whichever is sending.
 
 ## Wire protocol

@@ -2,7 +2,7 @@ import Foundation
 
 /// Which media server an item came from.
 enum MediaSource: String, CaseIterable, Identifiable, Codable {
-    case jellyfin, plex, youtube, nas
+    case jellyfin, plex, youtube, nas, nuvio
     var id: String { rawValue }
     var label: String {
         switch self {
@@ -10,6 +10,7 @@ enum MediaSource: String, CaseIterable, Identifiable, Codable {
         case .plex: return "Plex"
         case .youtube: return "YouTube"
         case .nas: return "NAS"
+        case .nuvio: return "Nuvio"
         }
     }
 }
@@ -61,6 +62,11 @@ struct MediaItem: Identifiable, Hashable, Codable {
     var artURL: URL? = nil
     /// Episodes: the series name (card title in poster rows).
     var showTitle: String? = nil
+    /// Request headers the stream needs (Stremio addons' proxyHeaders). Optional so older saved
+    /// items still decode.
+    var httpHeaders: [String: String]? = nil
+    /// Nuvio: which addon and release this came from, to fetch a fresh link later.
+    var nuvioStream: NuvioStreamRef? = nil
 
     var isShow: Bool { showKey != nil }
 

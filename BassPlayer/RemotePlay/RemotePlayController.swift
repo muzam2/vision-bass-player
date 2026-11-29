@@ -21,7 +21,7 @@ final class RemotePlayController: ObservableObject {
     }
 
     @Published private(set) var consoles: [PSConsole] = []
-    @Published var settings: RemotePlaySettings { didSet { saveSettings() } }
+    @Published var settings: RemotePlaySettings { didSet { saveSettings(); input.touchesEnabled = settings.touchpadTouches } }
     /// Last account ID typed or received, offered for the next pairing.
     @Published var accountIDText: String { didSet { UserDefaults.standard.set(accountIDText, forKey: "rp.accountID") } }
     @Published private(set) var hostStates: [UUID: Chiaki.HostState] = [:]
@@ -215,18 +215,26 @@ final class RemotePlayController: ObservableObject {
         let audio = RemotePlayAudio(bassLink: BassLinkHolder.shared)
         let session = ChiakiSession()
         let sink = frameSink
-        // 4K upscaling (MetalFX spatial) for SDR streams; HDR keeps its native 10-bit path.
-        // MetalFX needs visionOS 1 / tvOS 27.1; without it the frame passes through untouched.
-        var upscale: (CVPixelBuffer) -> CVPixelBuffer = { $0 }
-        if settings.upscale4K, settings.codec != .h265HDR,
-           #available(visionOS 1.0, tvOS 27.1, iOS 16.0, macOS 13.0, *) {
+        // 4K upscaling (MetalFX spatial, SDR and HDR) with the picture controls applied in the
+        // same pass. With upscaling off or unavailable the picture controls still apply, at
+        // native resolution. MetalFX needs visionOS 1 / tvOS 27.1.
+        var upscale: (CVPixelBuffer) -> CVPixelBuffer? = { _ in nil }
+        #if canImport(MetalFX)
+        if settings.upscale4K, #available(visionOS 1.0, tvOS 27.1, iOS 16.0, macOS 13.0, *) {
             let upscaler = RemotePlayUpscaler()
-            upscale = { upscaler?.upscale($0) ?? $0 }
+            upscale = { upscaler?.upscale($0) }
             DiagLog.log("4K upscaling requested; upscaler built=\(upscaler != nil)", "rp")
         } else {
-            DiagLog.log("4K upscaling off (on=\(settings.upscale4K), codec=\(settings.codec.label))", "rp")
+            DiagLog.log("4K upscaling off (on=\(settings.upscale4K))", "rp")
         }
-        decoder.onFrame = { pb, time in sink.push(upscale(pb), time: time) }
+        #else
+        DiagLog.log("4K upscaling unavailable (no MetalFX in this SDK)", "rp")
+        #endif
+        let picture = PictureProcessor(label: "remote play")
+        decoder.onFrame = { pb, time in
+            let frame = upscale(pb) ?? picture.process(pb, PictureAdjustments.shared.current) ?? pb
+            sink.push(frame, time: time)
+        }
         session.onVideo = { buf, lost, recovered in decoder.decode(buf, framesLost: lost, recovered: recovered) }
         session.onAudioFormat = { ch, rate in audio.configure(channels: ch, sampleRate: rate) }
         session.onAudio = { pcm, frames in audio.push(pcm, frames: frames) }
@@ -238,6 +246,7 @@ final class RemotePlayController: ObservableObject {
         self.session = session
         input.motionEnabled = settings.motion
         input.triggerEffectsEnabled = settings.dualSenseEffects
+        input.touchesEnabled = settings.touchpadTouches
 
         let config = ChiakiSession.Config(console: console, settings: settings)
         do {

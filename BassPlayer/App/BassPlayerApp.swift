@@ -8,6 +8,7 @@ struct BassPlayerApp: App {
     @StateObject private var plex: PlexClient
     @StateObject private var youtube: YouTubeClient
     @StateObject private var nas: NASClient
+    @StateObject private var nuvio: NuvioClient
     @StateObject private var bassLink: BassLink
     #if os(visionOS)
     @StateObject private var immersive = ImmersiveScreenModel()
@@ -30,11 +31,13 @@ struct BassPlayerApp: App {
         let px = PlexClient()
         let yt = YouTubeClient()
         let ns = NASClient()
-        let lib = LibraryStore(jellyfin: jf, plex: px, youtube: yt, nas: ns)
+        let nv = NuvioClient()
+        let lib = LibraryStore(jellyfin: jf, plex: px, youtube: yt, nas: ns, nuvio: nv)
         _jellyfin = StateObject(wrappedValue: jf)
         _plex = StateObject(wrappedValue: px)
         _youtube = StateObject(wrappedValue: yt)
         _nas = StateObject(wrappedValue: ns)
+        _nuvio = StateObject(wrappedValue: nv)
         _library = StateObject(wrappedValue: lib)
 
         if DemoData.isEnabled {
@@ -42,6 +45,8 @@ struct BassPlayerApp: App {
         }
 
         FFmpegConfig.apply()
+        // Picture adjustment (Settings → Picture adjustment) on every film frame KSPlayer shows.
+        PictureAdjustments.shared.installFilmHook()
         if UserDefaults.standard.bool(forKey: "diag.live"),
            let url = URL(string: UserDefaults.standard.string(forKey: "diag.uploadURL") ?? "http://192.168.0.191:8799/log") {
             DiagLog.shared.setLive(url: url)
@@ -65,6 +70,7 @@ struct BassPlayerApp: App {
                 }
         }
         .defaultSize(width: 1280, height: 820)
+        .handlesExternalEvents(matching: Set(ExternalPlayLink.schemes))
 
         // The player lives in its own window so the library stays usable beside it.
         WindowGroup(id: PlayerWindow.id, for: MediaItem.self) { $item in
@@ -73,6 +79,7 @@ struct BassPlayerApp: App {
                 .environmentObject(immersive)
         }
         .defaultSize(width: 1600, height: 900)
+        .handlesExternalEvents(matching: [])
         // Never restore the player at launch: if a file crashes the player, restoration would
         // reopen the same file and crash again before the user can do anything.
         .restorationBehavior(.disabled)
@@ -84,6 +91,7 @@ struct BassPlayerApp: App {
                 .environmentObject(immersive)
         }
         .defaultSize(width: 1600, height: 900)
+        .handlesExternalEvents(matching: [])
         .restorationBehavior(.disabled)
 
         ImmersiveSpace(id: ImmersiveScreenSpace.id) {
@@ -117,6 +125,7 @@ private struct AppEnvironment: ViewModifier {
             .environmentObject(plex)
             .environmentObject(youtube)
             .environmentObject(nas)
+            .environmentObject(library.nuvio)
             .environmentObject(bassLink)
     }
 }

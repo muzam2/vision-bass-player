@@ -392,6 +392,8 @@ struct ImmersiveControlPanel: View {
     @Environment(\.dismissImmersiveSpace) private var dismissImmersiveSpace
     @Environment(\.openWindow) private var openWindow
     @ObservedObject private var rp = RemotePlayController.shared
+    @ObservedObject private var picture = PictureAdjustments.shared
+    @State private var showPicture = false
 
     var body: some View {
         VStack(spacing: 14) {
@@ -455,9 +457,27 @@ struct ImmersiveControlPanel: View {
                     .buttonStyle(.borderedProminent)
                     .gridCellColumns(2)
                 }
+                GridRow {
+                    Label("Room dim", systemImage: "lightbulb")
+                    Slider(value: $model.roomDim, in: 0...1).frame(width: 190)
+                        .disabled(model.darkRoom)
+                    Toggle("Full immersion", isOn: $model.darkRoom).gridCellColumns(2)
+                    Toggle("Flip", isOn: $model.flipV).gridCellColumns(2)
+                }
             }
             .font(.callout)
             .labelStyle(.iconOnly)
+            HStack {
+                Button { showPicture.toggle(); onInteract() } label: {
+                    Label(showPicture ? "Hide picture adjustment" : "Picture adjustment",
+                          systemImage: "slider.horizontal.3")
+                }
+                Spacer()
+            }
+            if showPicture {
+                VStack(alignment: .leading, spacing: 10) { PictureAdjustmentControls() }
+                    .frame(maxWidth: 640, alignment: .leading)
+            }
             if !debugLine.isEmpty {
                 Text(debugLine).font(.system(size: 12, design: .monospaced)).foregroundStyle(.secondary).lineLimit(1)
             }
@@ -470,6 +490,8 @@ struct ImmersiveControlPanel: View {
         .onChange(of: model.curvature) { _, _ in onInteract() }
         .onChange(of: model.height) { _, _ in onInteract() }
         .onChange(of: model.tilt) { _, _ in onInteract() }
+        .onChange(of: picture.values) { _, _ in onInteract() }
+        .onChange(of: model.roomDim) { _, _ in onInteract() }
     }
 
     /// Back to the window: open it (or the library when nothing plays) *before* the space goes,
@@ -527,28 +549,16 @@ struct ImmersiveScreenSettings: View {
 
     var body: some View {
         Form {
-            Section("Screen") {
-                LabeledSlider("Width", value: $model.width, range: 1...14, unit: "m")
-                LabeledSlider("Distance", value: $model.distance, range: 1...10, unit: "m")
-                LabeledSlider("Height", value: $model.height, range: -2...2, unit: "m")
-                LabeledSlider("Tilt", value: $model.tilt, range: -60...85, unit: "°")
-                LabeledSlider("Curve", value: $model.curvature, range: 0...1, unit: "")
-                HStack {
-                    Button("Recentre") { model.recentreRequest += 1 }
-                    Button("Reset placement") { model.reset() }
-                }
-            }
-            Section("Picture") {
-                Toggle("Flip vertically", isOn: $model.flipV)
+            Section("Subtitles") {
                 Picker("Subtitle size", selection: $subtitlePercent) {
                     ForEach(SubtitleSize.options, id: \.self) { p in Text(p == 100 ? "Normal" : "\(p) %").tag(p) }
                 }
             }
-            Section("Room") {
-                Toggle("Full immersion (hide passthrough)", isOn: $model.darkRoom)
-                LabeledSlider("Room dim", value: $model.roomDim, range: 0...1, unit: "")
-                    .disabled(model.darkRoom)
+            Section("Picture adjustment") {
+                PictureAdjustmentControls()
             }
+            // Screen placement, room dimming and flip live on the cinema panel, where they act at
+            // once; in the window they did nothing.
         }
         .formStyle(.grouped)
     }

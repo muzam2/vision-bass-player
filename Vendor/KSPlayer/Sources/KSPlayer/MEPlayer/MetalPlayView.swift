@@ -406,6 +406,7 @@ extension MetalPlayView {
             let sar = pixelBuffer.aspectRatio
             // Dolby Vision profile 5 must go through our Metal shader; the display layer can't map IPT.
             let dovi = frame.dovi?.needsMapping == true ? frame.dovi : nil
+            // (Picture adjustment is applied when the frame is decoded: MEPlayerItemTrack.)
             shared.noteFrame(frame, pixelBuffer: nil)
             renderStats.presented += 1
             frameSink?(frame, pixelBuffer, cmtime)

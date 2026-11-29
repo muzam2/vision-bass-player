@@ -720,6 +720,7 @@ final class TimestampedVideoPresenter: TimestampedPresenting, @unchecked Sendabl
 
     private func enqueue(_ frame: VideoVTBFrame, renderer: AVSampleBufferVideoRenderer, source: OutputRenderSourceDelegate, lookahead: Double, hostNow: Double) {
         lastPTS = frame.seconds
+        // (Picture adjustment is applied when the frame is decoded: MEPlayerItemTrack.)
         guard let pixelBuffer = frame.corePixelBuffer?.cvPixelBuffer else {
             stats.unwrappable += 1
             return

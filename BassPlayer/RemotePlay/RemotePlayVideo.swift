@@ -144,12 +144,12 @@ final class RemotePlayVideoDecoder {
             kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any](),
             kCVPixelBufferMetalCompatibilityKey as String: true,
         ]
-        // SDR: ask for plain 8-bit 4:2:0. Left to itself VideoToolbox may return a lossless-
-        // compressed layout that Core Image / MetalFX can't read, so 4K upscaling silently skipped
-        // every frame. HDR keeps the decoder's native 10-bit format.
-        if !hdr {
-            attrs[kCVPixelBufferPixelFormatTypeKey as String] = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
-        }
+        // Ask for plain 4:2:0 (8-bit SDR, 10-bit HDR). Left to itself VideoToolbox may return a
+        // lossless-compressed layout that Core Image / MetalFX can't take, so 4K upscaling and the
+        // picture controls would skip every frame.
+        attrs[kCVPixelBufferPixelFormatTypeKey as String] = hdr
+            ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+            : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         var s: VTDecompressionSession?
         let status = VTDecompressionSessionCreate(allocator: kCFAllocatorDefault, formatDescription: desc,
                                                   decoderSpecification: nil,

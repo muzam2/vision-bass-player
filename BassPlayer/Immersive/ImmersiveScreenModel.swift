@@ -35,7 +35,8 @@ final class ImmersiveScreenModel: ObservableObject {
     /// Flip texture vertically if the picture renders upside down.
     @Published var flipV: Bool { didSet { d.set(flipV, forKey: "imm.flipV") } }
     @Published var hdr: Bool { didSet { d.set(hdr, forKey: "imm.hdr") } }
-    /// Picture controls for the cinema screen (applied in CoreImage). 0 = neutral.
+    /// Older per-cinema picture values, no longer shown or applied: picture adjustment is now
+    /// app-wide (`PictureAdjustments`). Kept so saved settings still decode.
     @Published var brightness: Double { didSet { d.set(brightness, forKey: "imm.brightness") } }
     @Published var contrast: Double { didSet { d.set(contrast, forKey: "imm.contrast") } }
     @Published var saturation: Double { didSet { d.set(saturation, forKey: "imm.saturation") } }

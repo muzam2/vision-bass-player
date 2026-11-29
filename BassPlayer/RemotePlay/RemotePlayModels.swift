@@ -49,8 +49,10 @@ struct RemotePlaySettings: Codable, Equatable {
     var dualSenseEffects = true
     /// Gyro and accelerometer from the controller (games that use motion aiming).
     var motion = false
-    /// Upscale the decoded frame to 4K with MetalFX spatial upscaling (SDR streams only).
+    /// Upscale the decoded frame to 4K with MetalFX spatial upscaling (SDR and HDR).
     var upscale4K = true
+    /// Send touchpad finger positions (swipes). Off by default: only the click is sent.
+    var touchpadTouches = false
 }
 
 extension RemotePlaySettings {
@@ -67,6 +69,7 @@ extension RemotePlaySettings {
         s.dualSenseEffects = try c.decodeIfPresent(Bool.self, forKey: .dualSenseEffects) ?? s.dualSenseEffects
         s.motion = try c.decodeIfPresent(Bool.self, forKey: .motion) ?? s.motion
         s.upscale4K = try c.decodeIfPresent(Bool.self, forKey: .upscale4K) ?? s.upscale4K
+        s.touchpadTouches = try c.decodeIfPresent(Bool.self, forKey: .touchpadTouches) ?? s.touchpadTouches
         self = s
     }
 }
@@ -121,6 +124,13 @@ enum RemotePlayVault {
         var out: CFTypeRef?
         if SecItemCopyMatching(query as CFDictionary, &out) == errSecSuccess, let data = out as? Data,
            let list = try? JSONDecoder().decode([PSConsole].self, from: data) {
+            SecretMirror.set(data, for: mirrorKey)               // migrates existing installs
+            return list
+        }
+        // Keychain items are only visible to the signature that saved them (iloader vs
+        // SideStore); the container copy survives either.
+        if let data = SecretMirror.get(mirrorKey),
+           let list = try? JSONDecoder().decode([PSConsole].self, from: data) {
             return list
         }
         if let data = UserDefaults.standard.data(forKey: fallbackKey),
@@ -130,8 +140,11 @@ enum RemotePlayVault {
         return []
     }
 
+    private static let mirrorKey = "remoteplay|consoles"
+
     static func save(_ consoles: [PSConsole]) {
         guard let data = try? JSONEncoder().encode(consoles) else { return }
+        SecretMirror.set(data, for: mirrorKey)
         let base: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,

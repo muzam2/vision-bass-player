@@ -153,15 +153,19 @@ struct TransportBar: View {
                 if playback.state == .buffering { ProgressView().controlSize(.small) }
                 Spacer()
                 AudioTrackMenu(playback: playback)
+                BassLevelMenu()
                 SubtitleMenu(model: playback.coordinator.subtitleModel, coordinator: playback.coordinator, externalURLs: item.subtitleURLs)
                 SubtitleSizeMenu()
                 speedMenu
                 Divider().frame(height: 24)
                 StereoPickerMenu(item: item)
-                ProjectionPickerMenu(item: item)
+                if onScreenSettings == nil {
+                    ProjectionPickerMenu(item: item)   // VR projection only shows in the cinema
+                }
                 ImmersiveScreenToggle(compact: true)
                 if let onScreenSettings {
                     Button(action: onScreenSettings) { Image(systemName: "slider.horizontal.3") }
+                        .help("Picture and subtitles")
                 }
             }
             .font(.title2)
