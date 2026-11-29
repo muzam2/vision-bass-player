@@ -188,6 +188,21 @@ the headset).** New **PlayStation** tab. The owner's PS5 is jailbroken; he wants
   GitHub release (the repo has no licence, so it is not bundled), sends it over TCP to 9021 and
   parses `Pin code: 1234 5678` / `Account ID: <base64>` from the loader's stdout on the same
   socket; the socket stays open until pairing finishes (the payload keeps the PIN valid).
+  **On firmware 13.40 this payload fails** ("process received signal 17 but SIGTRAP was
+  expected" — its ptrace call into ShellUI is refused, rebuilt or not). The owner's PS5 was
+  paired with francoataffarel/ActRemoteLink's `pin` payload instead (libSceRemoteplay, no
+  ptrace; PIN printed and shown as a notification) and the PIN entered by hand. The released
+  OffAct also crashes on 13.40; a rebuild against the current ps5-payload-dev toolchain works.
+- *First run on hardware (2026-11-28/29, PS5 13.40, PR #1):* audio was choppy because
+  `ChiakiSession` wrapped only `frames` Int16s of the stereo PCM (chiaki's count is per
+  channel) — half of every packet reached the ring buffer; fixed. The controller's PS button
+  opens the visionOS menu whatever `preferredSystemGestureState` says, so the stream strip and
+  the cinema panel have an on-screen PS button. `RemotePlayUpscaler` (MetalFX spatial, 4K,
+  SDR → BGRA/709, HDR → ARGB2101010 BT.2020/PQ; Core Image flipped vertically into the Metal
+  texture, output colour-tagged) works on device for SDR; HDR not yet seen on hardware.
+  Open: games react to a thumb resting on the touchpad (diagnostic logging of touchpad clicks
+  and touches is in), and the app's wake-from-rest didn't wake the console (check the PS5's
+  rest-mode network settings first).
 - *Windows:* stream window `RemotePlayWindow.id`; closing it (scene disconnect) ends the
   session unless `cinemaShowing`. Cinema: the window's Cinema button opens the space and
   dismisses the window; `ImmersiveScreenModel.noteClosed` calls
@@ -363,6 +378,10 @@ marked "Bass Player patch" in the source):
 - `MEPlayer/KSMEPlayer.swift` — passes `playbackRate` and the start of a seek to the view;
   leaves the layer's control timebase alone while the pump owns it.
 - `AVPlayer/KSOptions.swift` — `videoDelay` behind a lock (read by the pump).
+- `MEPlayer/VideoFrameTransform.swift` (new) — app hook over every hardware frame before it
+  is shown; called in `MetalPlayView.draw` (window + frame sink → cinema) and
+  `TimestampedVideoPresenter.enqueue` (pump queue). Bass Player's picture adjustment
+  (`Player/PictureAdjustments.swift`) installs it at launch.
 
 ### FFmpegKit (Vendor/FFmpegKit)
 **Current (branch `ffmpeg-9.1`, 2026-11-21): FFmpeg n9.1 compiled by our own workflow, release

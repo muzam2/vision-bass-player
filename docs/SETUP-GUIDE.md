@@ -333,9 +333,41 @@ in the app; game sound goes to the sub like a film's.
   and the audio buffer.
 - If the controller does nothing, look at the stream window (or open the cinema) so the
   app has focus; the system uses the controller for its own menus otherwise.
+- The controller's own **PS** button opens the Vision Pro's menu (visionOS keeps it). Use the
+  **PS** button on the stream's control strip, or on the cinema panel, to reach the console's
+  home screen.
+- **4K upscaling (MetalFX)** in the stream settings sharpens the 1080p stream to 4K with
+  Apple's MetalFX upscaler, SDR and HDR. It takes effect on the next connect; turn it off if
+  the headset runs hot.
 
 Game bass reaches the sub about 100 ms after the picture (games can't be delayed the way
 films are). Turn the sub down for fast games if that bothers you.
+
+## 10f. Picture adjustment
+
+**Settings → Picture adjustment** has brightness, contrast, saturation, gamma and sharpness.
+The same settings apply to films and Remote Play, in the window and on the cinema screen, SDR
+and HDR, and changes show straight away. You can also reach them from **Picture** on the
+Remote Play strip, **Picture adjustment** on the cinema panel, and the cinema's screen
+settings. Gamma above 1 darkens the mid-tones; below 1 lifts them. **Reset picture** puts
+everything back; at the neutral values no processing happens at all.
+
+Not covered: Dolby Vision profile 5 films and software-decoded formats (drawn by the app's
+own Metal shader).
+
+## 10g. Nuvio
+
+[Nuvio](https://github.com/tapframe/NuvioMobile) (a Stremio-style app that plays streams
+from Stremio addons) can hand a stream to an external player. Bass Player answers to the
+players Nuvio knows as **Outplayer** and **VidHub**:
+
+1. Install Nuvio on the Vision Pro (its iOS build; it runs as a compatible app).
+2. In Nuvio's player settings choose the external player **Outplayer** (it passes the title
+   too; VidHub works but sends the link only).
+3. Pick something in Nuvio and a stream: Bass Player opens and plays it, with the sub.
+
+Anything else can use `bassplayer://play?url=<stream>&title=<name>&sub=<subtitle url>`.
+Debrid and other web links play; torrent streams have to go through Nuvio's own player.
 
 ## 11. Troubleshooting
 

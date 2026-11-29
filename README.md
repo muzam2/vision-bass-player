@@ -105,8 +105,12 @@ See **docs/SETUP-GUIDE.md** for the step-by-step setup.
 - **Comfort & playback:** recentre on your current head pose (ARKit device anchor; use it
   lying down), screen placement remembered, resume where you left off with progress synced to
   Jellyfin (Continue Watching) and Plex (On Deck), external subtitles from both servers,
-  picture controls and HDR boost on the cinema screen, room dimming, autoplay next, sleep
-  timer, recent items.
+  room dimming, autoplay next, sleep timer, recent items.
+- **Picture adjustment:** brightness, contrast, saturation, gamma and sharpness (Settings →
+  Picture adjustment), one set for films and Remote Play, in the window and the cinema, SDR
+  and HDR. Neutral settings cost nothing.
+- **Nuvio:** pick **Outplayer** as Nuvio's external player and its streams open in Bass
+  Player (with the sub). `bassplayer://play?url=…&title=…` works from anything else.
 - **Two devices, one sub:** receiver accepts both and follows whichever is sending.
 
 ## Wire protocol
