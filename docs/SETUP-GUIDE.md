@@ -368,8 +368,12 @@ a front end for Stremio addons.
 3. Open a film (streams are listed under it) or a series (pick a season and an episode).
    Streams are grouped by addon; tap one and it plays in Bass Player, with the sub.
 
-Bass Player plays direct links (debrid, Usenet, HTTP). Plain torrent streams are shown but
-greyed out — use a debrid addon. Resume and Continue Watching follow the title, not the link,
+Bass Player plays direct links (debrid, Usenet, HTTP). For **torrent** results, set up
+**Debrid** in the Addons sheet: pick Real-Debrid, TorBox or Premiumize and paste your API
+key (kept in the Keychain; **Save and check** tests it). Tapping a torrent stream then asks
+that service for a direct link to the file (the episode's file, for season packs) and plays
+it — nothing is downloaded or shared from the headset. Torrents the service hasn't cached
+say so; pick another stream. Without debrid, torrent streams are greyed out. Resume and Continue Watching follow the title, not the link,
 and fetch a fresh link from the same addon when you come back. Nuvio's own account (synced
 addons and library) lives on Nuvio's private server, so addons are added here by link.
 

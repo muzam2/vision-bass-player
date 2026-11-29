@@ -111,8 +111,9 @@ See **docs/SETUP-GUIDE.md** for the step-by-step setup.
   and HDR. Neutral settings cost nothing.
 - **Nuvio:** a Nuvio tab, like Plex's: install Stremio addons by link (the same ones Nuvio
   uses), browse their catalogues, search, open a film or series, pick a stream from any addon
-  and it plays here with the sub. Continue Watching fetches a fresh link when a debrid link has
-  expired. The Nuvio app itself can also hand streams over (choose **Outplayer** as its external
+  and it plays here with the sub. Torrent results play through your debrid service
+  (Real-Debrid, TorBox or Premiumize, API key in the Keychain), as in Nuvio. Continue Watching
+  fetches a fresh link when a debrid link has expired. The Nuvio app itself can also hand streams over (choose **Outplayer** as its external
   player); `bassplayer://play?url=…&title=…` works from anything else.
 - **Two devices, one sub:** receiver accepts both and follows whichever is sending.
 

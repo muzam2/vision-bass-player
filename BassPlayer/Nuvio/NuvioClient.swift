@@ -109,9 +109,14 @@ struct NuvioStream: Identifiable, Hashable {
     var filename: String?
     var bingeGroup: String?
     var subtitles: [URL]
+    /// Stremio "sources" ("tracker:udp://…", "dht:…") and the file's index in the torrent.
+    var sources: [String] = []
+    var fileIdx: Int?
 
-    /// Bass Player plays direct links; torrents need Nuvio's own engine.
+    /// A direct link (debrid can turn a torrent into one: `NuvioClient.canPlay`).
     var isPlayable: Bool { url != nil }
+    var isTorrent: Bool { url == nil && infoHash != nil }
+    var trackers: [String] { sources.filter { $0.hasPrefix("tracker:") }.map { String($0.dropFirst("tracker:".count)) } }
 
     /// First line: the addon's label (often quality / provider).
     var headline: String { (name ?? addonName).replacingOccurrences(of: "\n", with: " ") }
@@ -163,6 +168,8 @@ final class NuvioClient: ObservableObject {
     @Published private(set) var isBusy = false
     @Published private(set) var isLoadingRows = false
     @Published var errorMessage: String?
+    /// Debrid service for torrent results (Addons → Debrid).
+    let debrid = DebridSettings()
 
     private let defaults = UserDefaults.standard
     private let session: URLSession = {
@@ -184,6 +191,26 @@ final class NuvioClient: ObservableObject {
     }
 
     var hasStreamAddon: Bool { addons.contains { a in a.resources.contains { $0.name == "stream" } } }
+
+    /// Direct links always; torrents once a debrid service is set up.
+    func canPlay(_ s: NuvioStream) -> Bool { s.isPlayable || (s.isTorrent && debrid.isConfigured) }
+
+    /// The player item for a stream, asking the debrid service for a link first if it's a torrent.
+    func prepareItem(meta: NuvioMeta, video: NuvioVideo?, stream: NuvioStream) async throws -> MediaItem {
+        var s = stream
+        if s.url == nil {
+            guard let hash = s.infoHash else { throw DebridError.failed("This stream can't play in Bass Player.") }
+            guard debrid.isConfigured, let provider = debrid.provider else { throw DebridError.notConfigured }
+            let r = try await DebridResolver.resolve(
+                .init(infoHash: hash, trackers: s.trackers, fileIdx: s.fileIdx, filename: s.filename,
+                      season: video?.season, episode: video?.episode),
+                provider: provider, apiKey: debrid.apiKey)
+            s.url = r.url
+            s.filename = r.filename ?? s.filename
+            DiagLog.log("debrid: \(provider.label) gave a link for \(meta.name)", "nuvio")
+        }
+        return item(for: meta, video: video, stream: s)
+    }
 
     // MARK: - Addons
 
@@ -364,13 +391,25 @@ final class NuvioClient: ObservableObject {
         item.episodeNumber = video?.episode
         item.httpHeaders = stream.headers.isEmpty ? nil : stream.headers
         item.nuvioStream = NuvioStreamRef(type: meta.type, videoId: videoId, addonBase: stream.addonBase,
-                                          bingeGroup: stream.bingeGroup, filename: stream.filename)
+                                          bingeGroup: stream.bingeGroup, filename: stream.filename,
+                                          infoHash: stream.infoHash, fileIdx: stream.fileIdx)
         return item
     }
 
     /// Debrid and similar links expire: before playing from Continue Watching, ask the same
     /// addon again and take the same release (binge group, else file name), else the first link.
     func resolve(_ item: MediaItem) async -> MediaItem {
+        if let ref = item.nuvioStream, let hash = ref.infoHash, debrid.isConfigured, let provider = debrid.provider,
+           let r = try? await DebridResolver.resolve(
+               .init(infoHash: hash, trackers: [], fileIdx: ref.fileIdx, filename: ref.filename,
+                     season: item.season, episode: item.episodeNumber),
+               provider: provider, apiKey: debrid.apiKey) {
+            var out = item
+            out.directURL = r.url
+            out.avPlayerURL = r.url
+            DiagLog.log("re-resolved \(item.title) via \(provider.label)", "nuvio")
+            return out
+        }
         guard let ref = item.nuvioStream,
               let addon = addons.first(where: { $0.base == ref.addonBase }),
               let fresh = try? await streams(addon, type: ref.type, videoId: ref.videoId).filter(\.isPlayable),
@@ -472,7 +511,8 @@ final class NuvioClient: ObservableObject {
                            url: link, infoHash: s["infoHash"] as? String,
                            externalURL: (s["externalUrl"] as? String).flatMap(URL.init(string:)),
                            headers: headers, filename: hints["filename"] as? String,
-                           bingeGroup: hints["bingeGroup"] as? String, subtitles: subs)
+                           bingeGroup: hints["bingeGroup"] as? String, subtitles: subs,
+                           sources: s["sources"] as? [String] ?? [], fileIdx: s["fileIdx"] as? Int)
     }
 }
 
@@ -483,6 +523,9 @@ struct NuvioStreamRef: Codable, Hashable {
     var addonBase: String
     var bingeGroup: String?
     var filename: String?
+    /// Debrid-played torrents: asked of the debrid service again rather than the addon.
+    var infoHash: String? = nil
+    var fileIdx: Int? = nil
 }
 
 enum NuvioError: LocalizedError {

@@ -241,11 +241,13 @@ struct NuvioStreamsList: View {
     @EnvironmentObject private var nuvio: NuvioClient
     @EnvironmentObject private var library: LibraryStore
     @State private var groups: [NuvioStreamGroup]?
+    @State private var resolving: UUID?
+    @State private var failure: (id: UUID, text: String)?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             SectionHeader(title: "Streams", detail: groups.map { g in
-                let n = g.reduce(0) { $0 + $1.streams.filter(\.isPlayable).count }
+                let n = g.reduce(0) { $0 + $1.streams.filter { nuvio.canPlay($0) }.count }
                 return "\(n) playable"
             })
             if let groups {
@@ -273,17 +275,29 @@ struct NuvioStreamsList: View {
     }
 
     private func row(_ s: NuvioStream) -> some View {
-        CardButton(action: { library.play(nuvio.item(for: meta, video: video, stream: s)) }) {
+        let playable = nuvio.canPlay(s)
+        return CardButton(action: { play(s) }) {
             HStack(alignment: .top, spacing: 14) {
-                Image(systemName: s.isPlayable ? "play.circle.fill" : "nosign")
-                    .font(.title2)
-                    .foregroundStyle(s.isPlayable ? Color.accentColor : .secondary)
+                if resolving == s.id {
+                    ProgressView().frame(width: 30)
+                } else {
+                    Image(systemName: playable ? "play.circle.fill" : "nosign")
+                        .font(.title2)
+                        .foregroundStyle(playable ? Color.accentColor : .secondary)
+                }
                 VStack(alignment: .leading, spacing: 4) {
                     Text(s.headline).font(.callout.weight(.semibold)).lineLimit(2)
                     if let d = s.detail { Text(d).font(.caption).foregroundStyle(.secondary).lineLimit(5) }
-                    if !s.isPlayable {
-                        Text(s.infoHash != nil ? "Torrent — Bass Player plays direct links only (use a debrid addon)" : "Opens outside the app")
-                            .font(.caption2).foregroundStyle(.orange)
+                    if s.isTorrent {
+                        Text(nuvio.debrid.isConfigured
+                             ? "Torrent · via \(nuvio.debrid.provider?.label ?? "debrid")"
+                             : "Torrent — set up debrid under Addons to play it")
+                            .font(.caption2).foregroundStyle(nuvio.debrid.isConfigured ? Color.secondary : Color.orange)
+                    } else if !s.isPlayable {
+                        Text("Opens outside the app").font(.caption2).foregroundStyle(.orange)
+                    }
+                    if let failure, failure.id == s.id {
+                        Text(failure.text).font(.caption2).foregroundStyle(.red)
                     }
                 }
                 Spacer(minLength: 0)
@@ -292,7 +306,21 @@ struct NuvioStreamsList: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
         }
-        .disabled(!s.isPlayable)
+        .disabled(!playable || resolving != nil)
+    }
+
+    private func play(_ s: NuvioStream) {
+        failure = nil
+        resolving = s.id
+        Task {
+            do {
+                let item = try await nuvio.prepareItem(meta: meta, video: video, stream: s)
+                library.play(item)
+            } catch {
+                failure = (s.id, error.localizedDescription)
+            }
+            resolving = nil
+        }
     }
 }
 
@@ -321,6 +349,7 @@ struct NuvioAddonsView: View {
                 } footer: {
                     Text("Paste an addon's link: in Nuvio it's under Settings → Addons; AIOStreams, Torrentio and other configurable addons show it on their configure page (the stremio:// install link works too). Torrent streams need a debrid service: Bass Player plays direct links.")
                 }
+                DebridSection(debrid: nuvio.debrid)
                 Section("Installed") {
                     ForEach(nuvio.addons) { a in
                         HStack(alignment: .top) {
@@ -358,5 +387,49 @@ struct NuvioAddonsView: View {
             }
             installing = false
         }
+    }
+}
+
+/// Debrid service and API key (Keychain), with a key check.
+private struct DebridSection: View {
+    @ObservedObject var debrid: DebridSettings
+    @State private var key = ""
+
+    var body: some View {
+        Section {
+            Picker("Service", selection: $debrid.provider) {
+                Text("None").tag(DebridProvider?.none)
+                ForEach(DebridProvider.allCases) { Text($0.label).tag(DebridProvider?.some($0)) }
+            }
+            if let provider = debrid.provider {
+                SecureField("\(provider.label) API key", text: $key)
+                    #if !os(tvOS)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    #endif
+                HStack {
+                    Button("Save and check") {
+                        debrid.setKey(key)
+                        Task { await debrid.check() }
+                    }
+                    .disabled(key.trimmingCharacters(in: .whitespaces).isEmpty)
+                    if !debrid.apiKey.isEmpty, key.isEmpty {
+                        Text("Key saved").foregroundStyle(.secondary)
+                    }
+                    if let status = debrid.status {
+                        Text(status).foregroundStyle(status == "Key works" ? Color.green : Color.secondary)
+                    }
+                }
+                if !debrid.apiKey.isEmpty {
+                    Button("Remove key", role: .destructive) { debrid.setKey(""); key = "" }
+                }
+            }
+        } header: {
+            Text("Debrid")
+        } footer: {
+            Text(debrid.provider.map { "Your API key is on \($0.keyPage). It stays in this device's Keychain. Torrent streams are sent to \($0.label), which returns a direct link if it already has the file cached; nothing is downloaded or shared from the headset." }
+                 ?? "Plays the torrent results your addons return, through Real-Debrid, TorBox or Premiumize: they hand back a direct link, so nothing is downloaded or shared from the headset.")
+        }
+        .onChange(of: debrid.provider) { _, _ in key = "" }
     }
 }
