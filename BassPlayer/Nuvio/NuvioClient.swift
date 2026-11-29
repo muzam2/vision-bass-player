@@ -447,6 +447,7 @@ final class NuvioClient: ObservableObject {
         }
         var rating = m["imdbRating"] as? String
         if rating == nil, let n = m["imdbRating"] as? NSNumber { rating = n.stringValue }
+        if rating?.trimmingCharacters(in: .whitespaces).isEmpty == true { rating = nil }   // Cinemeta sends ""
         return NuvioMeta(id: id, type: (m["type"] as? String) ?? fallbackType, name: name,
                          poster: url("poster"), background: url("background"), logo: url("logo"),
                          description: (m["description"] as? String) ?? (m["overview"] as? String),
