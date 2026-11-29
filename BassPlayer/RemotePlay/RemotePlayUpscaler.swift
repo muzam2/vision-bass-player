@@ -76,7 +76,11 @@ final class RemotePlayUpscaler {
               let command = commandQueue.makeCommandBuffer() else { return nil }
 
         // 1) YUV → RGB at native resolution (Core Image reads the buffer's colour tags).
-        ciContext.render(CIImage(cvPixelBuffer: src),
+        // Core Image's origin is bottom-left but a Metal texture's is top-left, so rendering
+        // straight in leaves the frame upside down; flip it vertically first.
+        let image = CIImage(cvPixelBuffer: src)
+            .transformed(by: CGAffineTransform(scaleX: 1, y: -1).translatedBy(x: 0, y: -CGFloat(h)))
+        ciContext.render(image,
                          to: inputTexture,
                          commandBuffer: command,
                          bounds: CGRect(x: 0, y: 0, width: w, height: h),
