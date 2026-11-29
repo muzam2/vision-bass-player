@@ -63,7 +63,7 @@ struct SettingsView: View {
                 LabeledContent {
                     Text(picture.values.isNeutral ? "Off" : "On")
                 } label: {
-                    Label("Picture adjustment", systemImage: "slider.horizontal.below.sun.max")
+                    Label("Picture adjustment", systemImage: "slider.horizontal.3")
                 }
             }
         } header: {

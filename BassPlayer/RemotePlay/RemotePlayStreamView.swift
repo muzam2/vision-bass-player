@@ -116,7 +116,7 @@ struct RemotePlayStreamView: View {
             #endif
             Button { rp.pressPS() } label: { Label("PS", systemImage: "house.fill") }
                 .disabled(rp.state != .streaming)
-            Button { showPicture.toggle() } label: { Label("Picture", systemImage: "slider.horizontal.below.sun.max") }
+            Button { showPicture.toggle() } label: { Label("Picture", systemImage: "slider.horizontal.3") }
                 #if os(visionOS)
                 .popover(isPresented: $showPicture) { PictureAdjustmentPanel().frame(width: 440).padding(24) }
                 #endif

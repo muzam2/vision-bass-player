@@ -463,7 +463,7 @@ struct ImmersiveControlPanel: View {
             HStack {
                 Button { showPicture.toggle(); onInteract() } label: {
                     Label(showPicture ? "Hide picture adjustment" : "Picture adjustment",
-                          systemImage: "slider.horizontal.below.sun.max")
+                          systemImage: "slider.horizontal.3")
                 }
                 Spacer()
             }

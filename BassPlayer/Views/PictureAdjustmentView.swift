@@ -93,7 +93,7 @@ private extension Double {
 struct PictureAdjustmentPanel: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Label("Picture adjustment", systemImage: "slider.horizontal.below.sun.max").font(.headline)
+            Label("Picture adjustment", systemImage: "slider.horizontal.3").font(.headline)
             PictureAdjustmentControls()
         }
     }
