@@ -69,9 +69,7 @@ final class ImmersiveFrameFeed {
     /// `ARGB2101010LEPacked` `CVPixelBuffer`'s Metal texture with no intermediate texture or blit.
     func push(doviFrame frame: VideoVTBFrame, with doviRenderer: DoviFrameRenderer, time: CMTime) {
         guard renderer.isReadyForMoreMediaData else { dropped += 1; return }
-        guard let src = frame.corePixelBuffer else { dropped += 1; return }
-        let w = Int(src.width), h = Int(src.height)
-        guard w > 0, h > 0,
+        guard let (w, h) = DoviFrameRenderer.frameSize(frame), w > 0, h > 0,
               let pb = dequeue(width: w, height: h, format: kCVPixelFormatType_ARGB2101010LEPacked) else {
             dropped += 1; return
         }

@@ -555,8 +555,8 @@ final class RemotePlayFrameSink: @unchecked Sendable {
     }
 
     private func makeSample(_ pb: CVPixelBuffer, time: CMTime) -> CMSampleBuffer? {
-        let transfer = CVBufferCopyAttachment(pb, kCVImageBufferTransferFunctionKey, nil)?.takeRetainedValue() as? String ?? ""
-        let primaries = CVBufferCopyAttachment(pb, kCVImageBufferColorPrimariesKey, nil)?.takeRetainedValue() as? String ?? ""
+        let transfer = CVBufferCopyAttachment(pb, kCVImageBufferTransferFunctionKey, nil) as? String ?? ""
+        let primaries = CVBufferCopyAttachment(pb, kCVImageBufferColorPrimariesKey, nil) as? String ?? ""
         let key = "\(CVPixelBufferGetWidth(pb))x\(CVPixelBufferGetHeight(pb))-\(CVPixelBufferGetPixelFormatType(pb))-\(primaries)-\(transfer)"
         let desc: CMVideoFormatDescription?
         lock.lock()

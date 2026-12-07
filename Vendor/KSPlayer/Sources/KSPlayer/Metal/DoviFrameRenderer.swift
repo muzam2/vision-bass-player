@@ -21,6 +21,12 @@ public final class DoviFrameRenderer {
         frame.dovi?.needsMapping == true
     }
 
+    /// Dimensions of the frame's pixel buffer, or nil if unavailable.
+    public static func frameSize(_ frame: VideoVTBFrame) -> (width: Int, height: Int)? {
+        guard let pb = frame.corePixelBuffer else { return nil }
+        return (Int(pb.width), Int(pb.height))
+    }
+
     /// Output pixel format of `render(frame:)` textures: 10-bit, PQ-encoded BT.2020.
     public static let outputPixelFormat: MTLPixelFormat = .bgr10a2Unorm
 

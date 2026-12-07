@@ -114,8 +114,7 @@ final class RemotePlayUpscaler: @unchecked Sendable {
     }
 
     private static func isHDR(_ pb: CVPixelBuffer) -> Bool {
-        guard let raw = CVBufferCopyAttachment(pb, kCVImageBufferTransferFunctionKey, nil)?.takeRetainedValue(),
-              let transfer = raw as? String else { return false }
+        guard let transfer = CVBufferCopyAttachment(pb, kCVImageBufferTransferFunctionKey, nil) as? String else { return false }
         return transfer == (kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ as String)
             || transfer == (kCVImageBufferTransferFunction_ITU_R_2100_HLG as String)
     }

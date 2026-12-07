@@ -376,8 +376,8 @@ final class RemotePlayInput: @unchecked Sendable {
 
         func stop() {
             stopped = true
-            leftEngine?.resetHandler = nil
-            rightEngine?.resetHandler = nil
+            leftEngine?.resetHandler = {}
+            rightEngine?.resetHandler = {}
             try? leftPlayer?.stop(atTime: CHHapticTimeImmediate)
             try? rightPlayer?.stop(atTime: CHHapticTimeImmediate)
             leftEngine?.stop()
