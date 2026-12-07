@@ -172,17 +172,28 @@ open class KSPlayerLayer: NSObject {
         }
     }
 
-    private lazy var timer: Timer = .scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
-        guard let self, self.player.isReadyToPlay else {
-            return
-        }
-        self.delegate?.player(layer: self, currentTime: self.player.currentPlaybackTime, totalTime: self.player.duration)
-        if self.player.playbackState == .playing, self.player.loadState == .playable, self.state == .buffering {
-            // 一个兜底保护，正常不能走到这里
-            self.state = .bufferFinished
-        }
-        if self.player.isPlaying {
-            MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPNowPlayingInfoPropertyElapsedPlaybackTime] = self.player.currentPlaybackTime
+    private var timer: Timer?
+
+    private func startTimer() {
+        runOnMainThread { [weak self] in
+            guard let self else { return }
+            if let timer = self.timer {
+                timer.fireDate = Date.distantPast
+                return
+            }
+            self.timer = .scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
+                guard let self, self.player.isReadyToPlay else {
+                    return
+                }
+                self.delegate?.player(layer: self, currentTime: self.player.currentPlaybackTime, totalTime: self.player.duration)
+                if self.player.playbackState == .playing, self.player.loadState == .playable, self.state == .buffering {
+                    // 一个兜底保护，正常不能走到这里
+                    self.state = .bufferFinished
+                }
+                if self.player.isPlaying {
+                    MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPNowPlayingInfoPropertyElapsedPlaybackTime] = self.player.currentPlaybackTime
+                }
+            }
         }
     }
 
@@ -238,6 +249,8 @@ open class KSPlayerLayer: NSObject {
     }
 
     deinit {
+        timer?.invalidate()
+        timer = nil
         if #available(iOS 15.0, tvOS 15.0, macOS 12.0, *) {
             player.pipController?.contentSource = nil
         }
@@ -308,7 +321,7 @@ open class KSPlayerLayer: NSObject {
             } else {
                 player.play()
             }
-            timer.fireDate = Date.distantPast
+            startTimer()
         }
         state = player.loadState == .playable ? .bufferFinished : .buffering
         MPNowPlayingInfoCenter.default().playbackState = .playing
@@ -320,7 +333,7 @@ open class KSPlayerLayer: NSObject {
     open func pause() {
         isAutoPlay = false
         player.pause()
-        timer.fireDate = Date.distantFuture
+        timer?.fireDate = Date.distantFuture
         state = .paused
         MPNowPlayingInfoCenter.default().playbackState = .paused
         runOnMainThread {
@@ -330,6 +343,8 @@ open class KSPlayerLayer: NSObject {
 
     public func stop() {
         KSLog("stop Player")
+        timer?.invalidate()
+        timer = nil
         state = .initialized
         player.shutdown()
         bufferedCount = 0
@@ -345,6 +360,7 @@ open class KSPlayerLayer: NSObject {
     open func seek(time: TimeInterval, autoPlay: Bool, completion: @escaping ((Bool) -> Void)) {
         if time.isInfinite || time.isNaN {
             completion(false)
+            return
         }
         if player.isReadyToPlay, player.seekable {
             player.seek(time: time) { [weak self] finished in
@@ -470,7 +486,7 @@ extension KSPlayerLayer: MediaPlayerDelegate {
             }
             state = .playedToTheEnd
         }
-        timer.fireDate = Date.distantFuture
+        timer?.fireDate = Date.distantFuture
         bufferedCount = 1
         runOnMainThread { [weak self] in
             guard let self else { return }

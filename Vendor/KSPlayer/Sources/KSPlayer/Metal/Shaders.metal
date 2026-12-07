@@ -124,9 +124,9 @@ fragment half4 displayYCCTexture(VertexOut in [[ stage_in ]],
 static inline float3 pqEOTF(float3 e) {
     const float m1 = 2610.0 / 16384.0, m2 = 2523.0 / 32.0;
     const float c1 = 3424.0 / 4096.0, c2 = 2413.0 / 128.0, c3 = 2392.0 / 128.0;
-    float3 p = pow(max(e, 0.0), float3(1.0 / m2));
+    float3 p = pow(clamp(e, 0.0, 1.0), float3(1.0 / m2));
     float3 num = max(p - c1, 0.0);
-    float3 den = c2 - c3 * p;
+    float3 den = max(c2 - c3 * p, 1e-6);
     return pow(num / den, float3(1.0 / m1));          // 0…1 == 0…10000 nits
 }
 
@@ -138,7 +138,7 @@ static inline float3 pqOETF(float3 l) {
 }
 
 static inline float doviMMR(constant float* d, int c, int piece, float3 sig) {
-    int order = int(d[DOVI_MMR_ORDER + c * 8 + piece]);
+    int order = clamp(int(d[DOVI_MMR_ORDER + c * 8 + piece]), 0, 3);
     float s = d[DOVI_MMR_CONSTANT + c * 8 + piece];
     float3 xo = sig;                        // sig^(o+1), updated each iteration
     for (int o = 0; o < order; o++) {
@@ -155,7 +155,7 @@ static inline float doviMMR(constant float* d, int c, int piece, float3 sig) {
 static inline float3 doviReshape(constant float* d, float3 sig) {
     float3 out = sig;
     for (int c = 0; c < 3; c++) {
-        int n = int(d[DOVI_NUM_PIVOTS + c]);
+        int n = clamp(int(d[DOVI_NUM_PIVOTS + c]), 0, 9);
         float s = sig[c];
         if (n < 2) continue;
         float lo = d[DOVI_PIVOTS + c * 9];

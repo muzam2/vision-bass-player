@@ -35,6 +35,7 @@ final class Edge264Decode: DecodeProtocol {
     private var reportedStereo = false
     private var reportedBitDepth = false
     private var sentEnd = false
+    private var lastTimestamp: Int64 = 0
 
     // MARK: - Detection
 
@@ -56,6 +57,7 @@ final class Edge264Decode: DecodeProtocol {
     private static func nalLengthSize(for assetTrack: FFmpegAssetTrack) -> Int {
         let par = assetTrack.codecpar
         guard let ex = par.extradata, par.extradata_size >= 7, ex[0] == 1 else { return 0 }   // avcC
+        if assetTrack.isConvertNALSize { return 3 }
         return Int(ex[4] & 3) + 1
     }
 
@@ -77,9 +79,13 @@ final class Edge264Decode: DecodeProtocol {
             }
         }
         guard p < size else { return [] }
-        readSets(Int(ex[p] & 0x1F)); p += 1
+        let spsCount = Int(ex[p] & 0x1F)
+        p += 1
+        readSets(spsCount)
         guard p < size else { return sets }
-        readSets(Int(ex[p])); p += 1
+        let ppsCount = Int(ex[p])
+        p += 1
+        readSets(ppsCount)
         return sets
     }
 
@@ -128,6 +134,10 @@ final class Edge264Decode: DecodeProtocol {
         KSLog("edge264 \(String(cString: edge264mvc_version())) decoding \(assetTrack.codecpar.width)x\(assetTrack.codecpar.height) H.264 (MVC), NAL length size \(nalLengthSize)")
     }
 
+    deinit {
+        shutdown()
+    }
+
     func decode() {
         doFlushCodec()
     }
@@ -137,6 +147,7 @@ final class Edge264Decode: DecodeProtocol {
         edge264mvc_flush(decoder)
         parameterSetsSent = false
         sentEnd = false
+        lastTimestamp = 0
     }
 
     func shutdown() {
@@ -219,7 +230,10 @@ final class Edge264Decode: DecodeProtocol {
         let hasRight = dep.planes.0 != nil && dep.planes.1 != nil && dep.planes.2 != nil
         if hasRight, !reportedStereo {
             reportedStereo = true
-            assetTrack.decodesStereoSideBySide = true
+            let track = assetTrack
+            DispatchQueue.main.async {
+                track.decodesStereoSideBySide = true
+            }
             KSLog("edge264: stereo pair decoded, output is full side-by-side \(w * 2)x\(h)")
         }
         let outW = hasRight ? w * 2 : w
@@ -241,11 +255,20 @@ final class Edge264Decode: DecodeProtocol {
             }
         }
         CVPixelBufferUnlockBaseAddress(pb, [])
+        let par = assetTrack.codecpar
+        CVBufferSetAttachment(pb, kCVImageBufferColorPrimariesKey, par.color_primaries.colorPrimaries ?? kCVImageBufferColorPrimaries_ITU_R_709_2, .shouldPropagate)
+        CVBufferSetAttachment(pb, kCVImageBufferTransferFunctionKey, par.color_trc.transferFunction ?? kCVImageBufferTransferFunction_ITU_R_709_2, .shouldPropagate)
+        CVBufferSetAttachment(pb, kCVImageBufferYCbCrMatrixKey, par.color_space.ycbcrMatrix ?? kCVImageBufferYCbCrMatrix_ITU_R_709_2, .shouldPropagate)
 
         let out = VideoVTBFrame(fps: assetTrack.nominalFrameRate, isDovi: false)
         out.corePixelBuffer = pb
         out.timebase = assetTrack.timebase
-        out.timestamp = base.pts
+        if base.pts != Int64.min {
+            out.timestamp = base.pts
+            lastTimestamp = base.pts
+        } else {
+            out.timestamp = lastTimestamp
+        }
         out.duration = base.user_data
         out.position = 0
         out.size = 0

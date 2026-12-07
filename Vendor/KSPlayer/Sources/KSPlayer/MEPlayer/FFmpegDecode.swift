@@ -101,7 +101,7 @@ class FFmpegDecode: DecodeProtocol {
                                 let conf = packet.assetTrack.dovi
                                 doviMetadata = DoviMetadata(avMetadata: data,
                                                             profile: Int(conf?.dv_profile ?? 0),
-                                                            blCompatibilityId: Int(conf?.dv_bl_signal_compatibility_id ?? 0))
+                                                            blCompatibilityId: conf.map { Int($0.dv_bl_signal_compatibility_id) })
                             } else if sideData.type == AV_FRAME_DATA_DYNAMIC_HDR_PLUS { // AVDynamicHDRPlus
                                 let data = sideData.data.withMemoryRebound(to: AVDynamicHDRPlus.self, capacity: 1) { $0 }.pointee
                             } else if sideData.type == AV_FRAME_DATA_DYNAMIC_HDR_VIVID { // AVDynamicHDRVivid

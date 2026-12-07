@@ -133,44 +133,49 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
             guard let self else {
                 return
             }
-            do {
-//                if packet.assetTrack.mediaType == .video {
-//                    print("[video] decode time: \(CACurrentMediaTime()-startTime)")
-//                    startTime = CACurrentMediaTime()
-//                }
-                let frame = try result.get()
-                if self.state == .flush || self.state == .closed {
-                    return
-                }
-                if self.seekTime > 0 {
-                    let timestamp = frame.timestamp + frame.duration
-//                    KSLog("seektime \(self.seekTime), frame \(frame.seconds), mediaType \(packet.assetTrack.mediaType)")
-                    if timestamp <= 0 || frame.timebase.cmtime(for: timestamp).seconds < self.seekTime {
+            autoreleasepool {
+                do {
+//                    if packet.assetTrack.mediaType == .video {
+//                        print("[video] decode time: \(CACurrentMediaTime()-startTime)")
+//                        startTime = CACurrentMediaTime()
+//                    }
+                    let frame = try result.get()
+                    if self.state == .flush || self.state == .closed {
                         return
+                    }
+                    if self.seekTime > 0 {
+                        let timestamp = frame.timestamp + frame.duration
+//                        KSLog("seektime \(self.seekTime), frame \(frame.seconds), mediaType \(packet.assetTrack.mediaType)")
+                        if timestamp <= 0 || frame.timebase.cmtime(for: timestamp).seconds < self.seekTime {
+                            return
+                        } else {
+                            self.seekTime = 0.0
+                        }
+                    }
+                    if let frame = frame as? Frame {
+                        // Bass Player patch: picture adjustment here, on the decode thread, so the
+                        // frame is ready before it is due and nothing runs at display time. Dolby
+                        // Vision profile 5 is mapped by the Metal shader instead.
+                        if let video = frame as? VideoVTBFrame, video.dovi?.needsMapping != true,
+                           let cv = video.corePixelBuffer?.cvPixelBuffer {
+                            video.corePixelBuffer = VideoFrameTransform.shared.apply(cv)
+                        }
+                        if self.state == .flush || self.state == .closed {
+                            return
+                        }
+                        self.outputRenderQueue.push(frame)
+                        self.outputRenderQueue.fps = packet.assetTrack.nominalFrameRate
+                    }
+                } catch {
+                    KSLog("Decoder did Failed : \(error)")
+                    if decoder is VideoToolboxDecode || decoder is Edge264Decode {
+                        decoder.shutdown()
+                        self.decoderMap[packet.assetTrack.trackID] = FFmpegDecode(assetTrack: packet.assetTrack, options: self.options)
+                        KSLog("VideoCodec switch to software decompression")
+                        self.doDecode(packet: packet)
                     } else {
-                        self.seekTime = 0.0
+                        self.state = .failed
                     }
-                }
-                if let frame = frame as? Frame {
-                    // Bass Player patch: picture adjustment here, on the decode thread, so the
-                    // frame is ready before it is due and nothing runs at display time. Dolby
-                    // Vision profile 5 is mapped by the Metal shader instead.
-                    if let video = frame as? VideoVTBFrame, video.dovi?.needsMapping != true,
-                       let cv = video.corePixelBuffer?.cvPixelBuffer {
-                        video.corePixelBuffer = VideoFrameTransform.shared.apply(cv)
-                    }
-                    self.outputRenderQueue.push(frame)
-                    self.outputRenderQueue.fps = packet.assetTrack.nominalFrameRate
-                }
-            } catch {
-                KSLog("Decoder did Failed : \(error)")
-                if decoder is VideoToolboxDecode || decoder is Edge264Decode {
-                    decoder.shutdown()
-                    self.decoderMap[packet.assetTrack.trackID] = FFmpegDecode(assetTrack: packet.assetTrack, options: self.options)
-                    KSLog("VideoCodec switch to software decompression")
-                    self.doDecode(packet: packet)
-                } else {
-                    self.state = .failed
                 }
             }
         }
@@ -185,7 +190,7 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
 
 final class AsyncPlayerItemTrack<Frame: MEFrame>: SyncPlayerItemTrack<Frame> {
     private let operationQueue = OperationQueue()
-    private var decodeOperation: BlockOperation!
+    private var decodeOperation: BlockOperation?
     // 无缝播放使用的PacketQueue
     private var loopPacketQueue: CircularBuffer<Packet>?
     var packetQueue = CircularBuffer<Packet>()
@@ -211,7 +216,7 @@ final class AsyncPlayerItemTrack<Frame: MEFrame>: SyncPlayerItemTrack<Frame> {
                     packetQueue.shutdown()
                     packetQueue = loopPacketQueue
                     self.loopPacketQueue = nil
-                    if decodeOperation.isFinished {
+                    if decodeOperation?.isFinished == true {
                         decode()
                     }
                 }
@@ -238,22 +243,23 @@ final class AsyncPlayerItemTrack<Frame: MEFrame>: SyncPlayerItemTrack<Frame> {
     override func decode() {
         isEndOfFile = false
         guard operationQueue.operationCount == 0 else { return }
-        decodeOperation = BlockOperation { [weak self] in
+        let operation = BlockOperation { [weak self] in
             guard let self else { return }
             Thread.current.name = self.operationQueue.name
             Thread.current.stackSize = KSOptions.stackSize
             self.decodeThread()
         }
-        decodeOperation.queuePriority = .veryHigh
-        decodeOperation.qualityOfService = .userInteractive
-        operationQueue.addOperation(decodeOperation)
+        operation.queuePriority = .veryHigh
+        operation.qualityOfService = .userInteractive
+        decodeOperation = operation
+        operationQueue.addOperation(operation)
     }
 
     private func decodeThread() {
         state = .decoding
         isEndOfFile = false
         decoderMap.values.forEach { $0.decode() }
-        outerLoop: while !decodeOperation.isCancelled {
+        outerLoop: while decodeOperation?.isCancelled != true {
             switch state {
             case .idle:
                 break outerLoop
@@ -298,7 +304,7 @@ final class AsyncPlayerItemTrack<Frame: MEFrame>: SyncPlayerItemTrack<Frame> {
     }
 
     override func seek(time: TimeInterval) {
-        if decodeOperation.isFinished {
+        if decodeOperation?.isFinished == true {
             decode()
         }
         epochLock.lock()

@@ -107,11 +107,13 @@ class MetalRender {
     /// outside the player view, e.g. a RealityKit screen). Output is PQ-encoded BT.2020 for
     /// Dolby Vision, otherwise whatever the source transfer function is.
     @MainActor
-    func render(pixelBuffer: PixelBufferProtocol, into texture: MTLTexture, dovi: DoviMetadata?) {
+    @discardableResult
+    func render(pixelBuffer: PixelBufferProtocol, into texture: MTLTexture, dovi: DoviMetadata?) -> Bool {
         renderPassDescriptor.colorAttachments[0].texture = texture
-        guard let commandBuffer = encode(pixelBuffer: pixelBuffer, display: .plane, dovi: dovi) else { return }
+        guard let commandBuffer = encode(pixelBuffer: pixelBuffer, display: .plane, dovi: dovi) else { return false }
         commandBuffer.commit()
         commandBuffer.waitUntilCompleted()
+        return commandBuffer.status == .completed
     }
 
     @MainActor

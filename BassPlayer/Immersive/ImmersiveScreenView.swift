@@ -4,6 +4,7 @@ import RealityKit
 import AVFoundation
 import ARKit
 import GameController
+import KSPlayer
 
 /// The cinema: a black void with a very large screen and nothing else. While it is open the
 /// player window is dismissed (playback lives in `LibraryStore.playback`, not in the window);
@@ -19,6 +20,7 @@ import GameController
 struct ImmersiveScreenView: View {
     @EnvironmentObject private var model: ImmersiveScreenModel
     @EnvironmentObject private var library: LibraryStore
+    @EnvironmentObject private var playback: PlaybackController
     @Environment(\.openWindow) private var openWindow
     @Environment(\.dismissWindow) private var dismissWindow
     @State private var screen = ModelEntity()
@@ -43,6 +45,7 @@ struct ImmersiveScreenView: View {
         var lastProjection: ScreenProjection = .flat
         var arSession: ARKitSession?
         var worldTracking: WorldTrackingProvider?
+        var arTask: Task<Void, Never>?
         var avPlayerBound: AVPlayer?
         var lastStatusLog = Date.distantPast
         var controls: Entity?
@@ -89,7 +92,6 @@ struct ImmersiveScreenView: View {
             applyTransform()
             screen.components.set(InputTargetComponent())
             screen.components.set(TapToggleComponent())
-            screen.generateCollisionShapes(recursive: false)
             bindBridge()
 
             if let controls = attachments.entity(for: Self.controlsID) {
@@ -103,16 +105,22 @@ struct ImmersiveScreenView: View {
             placeAttachments()
 
             // Head tracking for recentre; the device anchor needs no user permission.
-            Task { @MainActor in
+            state.arTask?.cancel()
+            state.arTask = Task { @MainActor in
                 let session = ARKitSession()
                 let world = WorldTrackingProvider()
                 do {
                     try await session.run([world])
+                    if Task.isCancelled {
+                        session.stop()
+                        return
+                    }
                     state.arSession = session
                     state.worldTracking = world
                     // The device anchor is nil until tracking is actually running.
                     for attempt in 1...30 {
                         try? await Task.sleep(for: .milliseconds(150))
+                        guard !Task.isCancelled else { return }
                         if recentre() { DiagLog.log("initial recentre after \(attempt) tries", "immersive"); break }
                         if attempt == 30 { DiagLog.log("no device anchor after 4.5 s; screen left at the space origin", "immersive") }
                     }
@@ -129,19 +137,18 @@ struct ImmersiveScreenView: View {
             applyTransform()
             applyDome()
             placeAttachments()
-            screen.generateCollisionShapes(recursive: false)
             state.controls?.isEnabled = showControls
         } attachments: {
             Attachment(id: Self.controlsID) {
                 ImmersiveControlPanel(debugLine: debugLine, onInteract: { scheduleHide() })
             }
             Attachment(id: Self.subtitlesID) {
-                SubtitleOverlay(model: library.playback.coordinator.subtitleModel, base: 30)
+                SubtitleOverlay(model: playback.coordinator.subtitleModel, base: 30)
                     .frame(width: 1800, height: 360, alignment: .bottom)
             }
         }
         .onChange(of: model.recentreRequest) { _, _ in recentre() }
-        .onChange(of: library.playback.state) { _, s in
+        .onChange(of: playback.state) { _, s in
             if s == .bufferFinished { scheduleHide() } else { showControls = true }
         }
         .gesture(tapGesture)
@@ -154,16 +161,23 @@ struct ImmersiveScreenView: View {
             scheduleHide()
             // The picture lives here now: close the player window, keep the film running. The
             // library window goes too — a cinema with the menu floating in it is not a cinema.
-            if library.playback.isActive {
-                library.playback.detachedForImmersive = true
+            if playback.isActive {
+                playback.detachedForImmersive = true
                 dismissWindow(id: PlayerWindow.id)
             }
             dismissWindow(id: MainWindow.id)
-            DiagLog.log("cinema screen opened (playback active: \(library.playback.isActive))", "immersive")
+            DiagLog.log("cinema screen opened (playback active: \(playback.isActive))", "immersive")
         }
         .onDisappear {
+            hideTask?.cancel()
+            hideTask = nil
+            state.arTask?.cancel()
+            state.arTask = nil
+            state.arSession?.stop()
+            state.arSession = nil
+            state.worldTracking = nil
             state.feed?.flush()
-            model.noteClosed(playback: library.playback, openWindow: openWindow,
+            model.noteClosed(playback: playback, openWindow: openWindow,
                              reason: "onDisappear; pushed \(state.feed?.pushed ?? 0), dropped \(state.feed?.dropped ?? 0)")
         }
         // PlayStation Remote Play can show its stream here; the controller then belongs to the
@@ -179,6 +193,11 @@ struct ImmersiveScreenView: View {
                 feed.push(pixelBuffer: pixelBuffer, time: time, doviTexture: doviTexture)
             }
         }
+        ImmersiveScreenBridge.shared.pushDoviFrame = { frame, renderer, time in
+            MainActor.assumeIsolated {
+                feed.push(doviFrame: frame, with: renderer, time: time)
+            }
+        }
     }
 
     private func scheduleHide() {
@@ -187,7 +206,7 @@ struct ImmersiveScreenView: View {
         hideTask = Task {
             try? await Task.sleep(for: .seconds(5))
             guard !Task.isCancelled else { return }
-            if library.playback.state == .bufferFinished { showControls = false }
+            if playback.state == .bufferFinished { showControls = false }
         }
     }
 
@@ -234,7 +253,7 @@ struct ImmersiveScreenView: View {
         let (w, h) = feed.frameSize
         if w > 0, h > 0 {
             let raw = bridge.stereoFormat.displayAspect(frameWidth: Double(w), frameHeight: Double(h))
-            let a = min(4.0, max(1.0, raw))
+            let a = min(4.0, max(0.4, raw))
             if abs(a - model.aspect) > 0.01 {
                 model.aspect = a
                 let msg = "aspect \(String(format: "%.3f", raw)) → \(String(format: "%.3f", a)) from \(w)x\(h) stereo=\(bridge.stereoFormat.rawValue)"
@@ -273,6 +292,7 @@ struct ImmersiveScreenView: View {
         } else {
             screen.model?.mesh = mesh
         }
+        screen.generateCollisionShapes(recursive: false)
     }
 
     private func applyTransform() {
@@ -388,6 +408,7 @@ struct ImmersiveControlPanel: View {
     var debugLine: String = ""
     var onInteract: () -> Void = {}
     @EnvironmentObject private var library: LibraryStore
+    @EnvironmentObject private var playback: PlaybackController
     @EnvironmentObject private var model: ImmersiveScreenModel
     @Environment(\.dismissImmersiveSpace) private var dismissImmersiveSpace
     @Environment(\.openWindow) private var openWindow
@@ -397,7 +418,7 @@ struct ImmersiveControlPanel: View {
 
     var body: some View {
         VStack(spacing: 14) {
-            if let item = library.playback.item, let session = library.playback.session {
+            if let item = playback.item, let session = playback.session {
                 HStack(spacing: 14) {
                     Text(item.title).font(.title3.weight(.semibold)).lineLimit(1)
                     Spacer()
@@ -406,23 +427,23 @@ struct ImmersiveControlPanel: View {
                         // End playback here (the audio must stop now, whatever happens to the
                         // scenes next), bring the library back, then take the cinema down.
                         DiagLog.log("stop pressed (cinema)", "player")
-                        library.playback.end()
+                        playback.end()
                         MainWindowTracker.shared.open(openWindow)
                         Task {
                             await dismissImmersiveSpace()
-                            model.noteClosed(playback: library.playback, openWindow: openWindow, reason: "stop")
+                            model.noteClosed(playback: playback, openWindow: openWindow, reason: "stop")
                         }
                     }
                 }
-                TransportBar(item: item, playback: library.playback, session: session)
+                TransportBar(item: item, playback: playback, session: session, onInteract: onInteract)
             } else if rp.cinemaShowing, rp.state == .streaming {
                 HStack(spacing: 14) {
                     Text("PlayStation").font(.title3.weight(.semibold)).lineLimit(1)
                     Spacer()
                     // visionOS keeps the controller's own PS button for its system menu, so the
                     // cinema needs its own way to reach the console.
-                    Button { rp.pressPS() } label: { Label("PS", systemImage: "house.fill") }
-                    Button { rp.sleepConsole() } label: { Label("Rest mode", systemImage: "moon.fill") }
+                    Button { onInteract(); rp.pressPS() } label: { Label("PS", systemImage: "house.fill") }
+                    Button { onInteract(); rp.sleepConsole() } label: { Label("Rest mode", systemImage: "moon.fill") }
                     Button { exitCinema() } label: { Label("Exit cinema", systemImage: "rectangle.on.rectangle") }
                         .buttonStyle(.borderedProminent)
                 }
@@ -442,8 +463,8 @@ struct ImmersiveControlPanel: View {
                     Slider(value: $model.distance, in: 1...10).frame(width: 190)
                     Label("Curve", systemImage: "rectangle.portrait.and.arrow.right")
                     Slider(value: $model.curvature, in: 0...1).frame(width: 150)
-                    Button("Recentre") { model.recentreRequest += 1 }
-                    Button("Reset") { model.reset() }
+                    Button("Recentre") { onInteract(); model.recentreRequest += 1 }
+                    Button("Reset") { onInteract(); model.reset() }
                 }
                 GridRow {
                     Label("Height", systemImage: "arrow.up.and.down")
@@ -492,6 +513,8 @@ struct ImmersiveControlPanel: View {
         .onChange(of: model.tilt) { _, _ in onInteract() }
         .onChange(of: picture.values) { _, _ in onInteract() }
         .onChange(of: model.roomDim) { _, _ in onInteract() }
+        .onChange(of: model.darkRoom) { _, _ in onInteract() }
+        .onChange(of: model.flipV) { _, _ in onInteract() }
     }
 
     /// Back to the window: open it (or the library when nothing plays) *before* the space goes,
@@ -499,12 +522,12 @@ struct ImmersiveControlPanel: View {
     private func exitCinema() {
         DiagLog.log("exit cinema pressed", "immersive")
         MainWindowTracker.shared.open(openWindow)
-        if let item = library.playback.item {
+        if let item = playback.item {
             openWindow(id: PlayerWindow.id, value: item)
         }
         Task {
             await dismissImmersiveSpace()
-            model.noteClosed(playback: library.playback, openWindow: openWindow, reason: "exit button")
+            model.noteClosed(playback: playback, openWindow: openWindow, reason: "exit button")
         }
     }
 }
@@ -512,7 +535,7 @@ struct ImmersiveControlPanel: View {
 /// Open / close button for the cinema screen (used by the player chrome).
 struct ImmersiveScreenToggle: View {
     @EnvironmentObject private var model: ImmersiveScreenModel
-    @EnvironmentObject private var library: LibraryStore
+    @EnvironmentObject private var playback: PlaybackController
     @Environment(\.openImmersiveSpace) private var openSpace
     @Environment(\.dismissImmersiveSpace) private var dismissSpace
     @Environment(\.openWindow) private var openWindow
@@ -523,9 +546,9 @@ struct ImmersiveScreenToggle: View {
             Task {
                 if model.isOpen {
                     MainWindowTracker.shared.open(openWindow)
-                    if let item = library.playback.item { openWindow(id: PlayerWindow.id, value: item) }
+                    if let item = playback.item { openWindow(id: PlayerWindow.id, value: item) }
                     await dismissSpace()
-                    model.noteClosed(playback: library.playback, openWindow: openWindow, reason: "toggle")
+                    model.noteClosed(playback: playback, openWindow: openWindow, reason: "toggle")
                 } else {
                     let result = await openSpace(id: ImmersiveScreenSpace.id)
                     DiagLog.log("openImmersiveSpace → \(result)", "immersive")
@@ -591,6 +614,7 @@ extension ImmersiveScreenModel {
         guard isOpen else { return }
         isOpen = false
         ImmersiveScreenBridge.shared.pushFrame = nil
+        ImmersiveScreenBridge.shared.pushDoviFrame = nil
         let wasDetached = playback.detachedForImmersive
         playback.detachedForImmersive = false
         MainWindowTracker.shared.open(openWindow)

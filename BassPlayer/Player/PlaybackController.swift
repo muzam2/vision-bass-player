@@ -100,7 +100,7 @@ final class PlaybackController: ObservableObject {
     /// re-appearing after the window was reopened just gets the running session back.
     @discardableResult
     func begin(item: MediaItem, url: URL, library: LibraryStore, leadMs: Int) -> FFmpegSession {
-        if let session, self.item?.id == item.id {
+        if let session, self.item?.id == item.id, self.url == url {
             DiagLog.log("resume view for \(item.title) (state \(state))", "playback")
             return session
         }
@@ -116,9 +116,16 @@ final class PlaybackController: ObservableObject {
         state = .initialized
         lastError = nil
         s.start(coordinator: coordinator, leadMs: leadMs, item: item, library: library)
+        // Reset subtitles synchronously before makeView so fast local/NAS opens cannot hit an
+        // async url.didSet wipe after readyToPlay already added external tracks.
+        if coordinator.subtitleModel.url != url {
+            coordinator.subtitleModel.url = url
+        }
         // Create the player here rather than waiting for a SwiftUI view to mount it: in the
         // cinema there is no window, and a view that appears later just adopts this player.
         _ = coordinator.makeView(url: url, options: s.options)
+        // Bind frameSink and frame pacing immediately without waiting for the 0.5 s poll timer.
+        s.pollNow()
         DiagLog.log("begin \(item.source.rawValue) · \(item.title)", "playback")
         return s
     }
@@ -128,7 +135,7 @@ final class PlaybackController: ObservableObject {
         guard item != nil else { return }
         DiagLog.log("end \(item?.title ?? "")", "playback")
         session?.stop()
-        coordinator.playerLayer?.pause()
+        coordinator.playerLayer?.stop()
         coordinator.playerLayer = nil
         // The subtitle list is only reset when the URL changes (so it survives the window being
         // re-created after the cinema). Playing the same file again then kept the stopped
@@ -178,7 +185,7 @@ final class PlaybackController: ObservableObject {
             guard let url = library.url(for: resolved) else { DiagLog.log("autoplay: no stream URL", "playback"); return }
             let s = begin(item: resolved, url: url, library: library, leadMs: leadMs)
             let stereo = library.effectiveStereo(for: resolved)
-            s.setStereo(stereo, immersiveStereo: stereo.isPacked)
+            s.setStereo(stereo, immersiveStereo: stereo.isPacked || stereo == .mvcPacked)
             ImmersiveScreenBridge.shared.projection = library.effectiveProjection(for: resolved)
             if resolved.source == .youtube { s.setSponsorSegments(await library.youtube.sponsorSegments(for: resolved)) }
         } catch {

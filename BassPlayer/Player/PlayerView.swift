@@ -46,7 +46,7 @@ struct PlayerView: View {
         .toolbar(.hidden, for: .navigationBar)   // the player chrome carries its own title + controls
         #else
         .toolbar {
-            ToolbarItem(placement: .automatic) { StereoPickerMenu(item: item) }
+            ToolbarItem(placement: .automatic) { StereoPickerMenu(item: resolved ?? item) }
         }
         #endif
     }
@@ -100,6 +100,7 @@ struct AVPlayerBackendView: View {
     let url: URL
 
     @EnvironmentObject private var bassLink: BassLink
+    @EnvironmentObject private var library: LibraryStore
     @StateObject private var controller: PlayerController
 
     init(item: MediaItem, url: URL) {
@@ -127,9 +128,9 @@ struct AVPlayerBackendView: View {
             .padding()
         }
         .onAppear {
+            library.playback.end()
             if bassLink.state == .off { bassLink.start() }
             controller.load(url: url)
-            ImmersiveScreenBridge.shared.pushFrame = nil
             ImmersiveScreenBridge.shared.stereoFormat = .mono
             ImmersiveScreenBridge.shared.avPlayer = controller.player
         }

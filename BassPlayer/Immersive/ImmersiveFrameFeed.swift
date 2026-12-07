@@ -23,8 +23,8 @@ import KSPlayer
 final class ImmersiveFrameFeed {
     let renderer = AVSampleBufferVideoRenderer()
 
-    var stereo: StereoFormat = .mono { didSet { if stereo != oldValue { formatCache = nil } } }
-    var projection: ScreenProjection = .flat { didSet { if projection != oldValue { formatCache = nil } } }
+    var stereo: StereoFormat = .mono { didSet { if stereo != oldValue { formatCache = nil; baseFormatCache = nil } } }
+    var projection: ScreenProjection = .flat { didSet { if projection != oldValue { formatCache = nil; baseFormatCache = nil } } }
 
     /// Size of the last frame pushed (full packed frame), for the screen's aspect ratio.
     private(set) var frameSize: (width: Int, height: Int) = (0, 0)
@@ -32,8 +32,10 @@ final class ImmersiveFrameFeed {
     private(set) var dropped = 0
     private(set) var lastError: String?
 
+    private var baseFormatCache: CMVideoFormatDescription?
     private var formatCache: CMFormatDescription?
-    private var formatKey = ""
+    private var formatStereo: StereoFormat = .mono
+    private var formatProjection: ScreenProjection = .flat
 
     private let device: MTLDevice
     private let commandQueue: MTLCommandQueue
@@ -58,9 +60,32 @@ final class ImmersiveFrameFeed {
 
     func flush() {
         renderer.flush()
+        if let cache = textureCache { CVMetalTextureCacheFlush(cache, 0) }
     }
 
     // MARK: - Entry point
+
+    /// Single-pass Dolby Vision profile 5 entry point: renders directly into a pooled
+    /// `ARGB2101010LEPacked` `CVPixelBuffer`'s Metal texture with no intermediate texture or blit.
+    func push(doviFrame frame: VideoVTBFrame, with doviRenderer: DoviFrameRenderer, time: CMTime) {
+        guard renderer.isReadyForMoreMediaData else { dropped += 1; return }
+        guard let src = frame.corePixelBuffer else { dropped += 1; return }
+        let w = Int(src.width), h = Int(src.height)
+        guard w > 0, h > 0,
+              let pb = dequeue(width: w, height: h, format: kCVPixelFormatType_ARGB2101010LEPacked) else {
+            dropped += 1; return
+        }
+        CVBufferRemoveAllAttachments(pb)
+        setColor(pb, primaries: kCVImageBufferColorPrimaries_ITU_R_2020, transfer: kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ, matrix: nil)
+        guard let dst = metalTexture(pb, plane: 0, format: DoviFrameRenderer.outputPixelFormat, usage: [.renderTarget, .shaderRead]) else {
+            dropped += 1; return
+        }
+        let ok = doviRenderer.render(frame: frame, into: dst)
+        if let cache = textureCache { CVMetalTextureCacheFlush(cache, 0) }
+        guard ok else { dropped += 1; return }
+        logOnce("dovi", "Dolby Vision frames \(w)x\(h) → ARGB2101010 PQ (single-pass)")
+        enqueue(pb, time: time)
+    }
 
     /// Push one decoded frame. `doviTexture` is the colour-mapped output for Dolby Vision
     /// profile 5 (takes precedence over the pixel buffer).
@@ -107,9 +132,12 @@ final class ImmersiveFrameFeed {
     // MARK: - Format description with APMP tags
 
     private func formatDescription(for pb: CVPixelBuffer) throws -> CMFormatDescription {
+        if let formatCache, let baseFormatCache,
+           formatStereo == stereo, formatProjection == projection,
+           CMVideoFormatDescriptionMatchesImageBuffer(baseFormatCache, imageBuffer: pb) {
+            return formatCache
+        }
         let w = CVPixelBufferGetWidth(pb), h = CVPixelBufferGetHeight(pb)
-        let key = "\(w)x\(h)-\(CVPixelBufferGetPixelFormatType(pb))-\(stereo.rawValue)-\(projection.rawValue)"
-        if let formatCache, formatKey == key { return formatCache }
         let base = try CMVideoFormatDescription(imageBuffer: pb)
         var ext = base.extensions
         switch stereo {
@@ -129,9 +157,11 @@ final class ImmersiveFrameFeed {
             ext[.horizontalFieldOfView] = .number(UInt32(360 * 1000))
         }
         let desc = try CMVideoFormatDescription(videoCodecType: base.mediaSubType, width: w, height: h, extensions: ext)
+        baseFormatCache = base
         formatCache = desc
-        formatKey = key
-        DiagLog.log("format \(key)", "immersive")
+        formatStereo = stereo
+        formatProjection = projection
+        DiagLog.log("format \(w)x\(h)-\(fourCC(CVPixelBufferGetPixelFormatType(pb)))-\(stereo.rawValue)-\(projection.rawValue)", "immersive")
         return desc
     }
 
@@ -149,9 +179,10 @@ final class ImmersiveFrameFeed {
             ? (full ? kCVPixelFormatType_420YpCbCr10BiPlanarFullRange : kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange)
             : (full ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
         guard let pb = dequeue(width: src.width, height: src.height, format: fmt) else { return nil }
+        CVBufferRemoveAllAttachments(pb)
         setColor(pb, primaries: src.colorPrimaries, transfer: src.transferFunction, matrix: src.yCbCrMatrix)
-        guard let dstY = metalTexture(pb, plane: 0, format: tenBit ? .r16Unorm : .r8Unorm),
-              let dstUV = metalTexture(pb, plane: 1, format: tenBit ? .rg16Unorm : .rg8Unorm),
+        guard let dstY = metalTexture(pb, plane: 0, format: tenBit ? .r16Unorm : .r8Unorm, usage: [.shaderRead, .shaderWrite]),
+              let dstUV = metalTexture(pb, plane: 1, format: tenBit ? .rg16Unorm : .rg8Unorm, usage: [.shaderRead, .shaderWrite]),
               let cmd = commandQueue.makeCommandBuffer() else { return nil }
         // LSB-aligned 10-bit (yuv420p10) must move up 6 bits for P010; P010 itself has leftShift 0.
         var scale: Float = (tenBit && src.leftShift > 0) ? Float(1 << src.leftShift) : 1
@@ -189,6 +220,8 @@ final class ImmersiveFrameFeed {
         }
         cmd.commit()
         cmd.waitUntilCompleted()
+        if let cache = textureCache { CVMetalTextureCacheFlush(cache, 0) }
+        guard cmd.status == .completed else { return nil }
         return pb
     }
 
@@ -208,13 +241,16 @@ final class ImmersiveFrameFeed {
             return nil
         }
         guard let pb = dequeue(width: tex.width, height: tex.height, format: kCVPixelFormatType_ARGB2101010LEPacked) else { return nil }
+        CVBufferRemoveAllAttachments(pb)
         setColor(pb, primaries: kCVImageBufferColorPrimaries_ITU_R_2020, transfer: kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ, matrix: nil)
-        guard let dst = metalTexture(pb, plane: 0, format: .bgr10a2Unorm),
+        guard let dst = metalTexture(pb, plane: 0, format: .bgr10a2Unorm, usage: [.shaderRead, .shaderWrite]),
               let cmd = commandQueue.makeCommandBuffer(), let blit = cmd.makeBlitCommandEncoder() else { return nil }
         Self.copy(blit, from: tex, to: dst)
         blit.endEncoding()
         cmd.commit()
         cmd.waitUntilCompleted()
+        if let cache = textureCache { CVMetalTextureCacheFlush(cache, 0) }
+        guard cmd.status == .completed else { return nil }
         return pb
     }
 
@@ -252,11 +288,15 @@ final class ImmersiveFrameFeed {
         return pb
     }
 
-    private func metalTexture(_ pb: CVPixelBuffer, plane: Int, format: MTLPixelFormat) -> MTLTexture? {
+    private func metalTexture(_ pb: CVPixelBuffer, plane: Int, format: MTLPixelFormat, usage: MTLTextureUsage? = nil) -> MTLTexture? {
         guard let cache = textureCache else { return nil }
-        let w = CVPixelBufferGetWidthOfPlane(pb, plane), h = CVPixelBufferGetHeightOfPlane(pb, plane)
+        let planar = CVPixelBufferIsPlanar(pb)
+        let w = planar ? CVPixelBufferGetWidthOfPlane(pb, plane) : CVPixelBufferGetWidth(pb)
+        let h = planar ? CVPixelBufferGetHeightOfPlane(pb, plane) : CVPixelBufferGetHeight(pb)
+        guard w > 0, h > 0 else { return nil }
+        let attrs: CFDictionary? = usage.map { [kCVMetalTextureUsage: $0.rawValue] as CFDictionary }
         var cvTex: CVMetalTexture?
-        let r = CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, cache, pb, nil, format, w, h, plane, &cvTex)
+        let r = CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, cache, pb, attrs, format, w, h, plane, &cvTex)
         guard r == kCVReturnSuccess, let cvTex, let tex = CVMetalTextureGetTexture(cvTex) else {
             logOnce("tex-\(plane)-\(format.rawValue)", "CVMetalTexture failed (\(r)) plane \(plane)")
             return nil

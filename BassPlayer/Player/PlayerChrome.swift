@@ -40,6 +40,7 @@ struct FFmpegPlayerChrome: View {
             } else {
                 controls
                     .opacity(showControls ? 1 : 0)
+                    .allowsHitTesting(showControls)
                     .animation(.easeInOut(duration: 0.2), value: showControls)
             }
         }
@@ -50,6 +51,10 @@ struct FFmpegPlayerChrome: View {
         }
         .onChange(of: playback.state, initial: true) { _, state in
             if state == .bufferFinished { scheduleHide() } else { showControls = true }
+        }
+        .onDisappear {
+            hideTask?.cancel()
+            hideTask = nil
         }
         .sheet(isPresented: $showScreenSettings) {
             NavigationStack {
@@ -123,7 +128,9 @@ struct FFmpegPlayerChrome: View {
             }
             .padding(16)
             Spacer()
-            TransportBar(item: item, playback: playback, session: session, onScreenSettings: { showScreenSettings = true })
+            TransportBar(item: item, playback: playback, session: session,
+                         onScreenSettings: { scheduleHide(); showScreenSettings = true },
+                         onInteract: { scheduleHide() })
                 .padding(.horizontal, 20).padding(.vertical, 14)
                 .glassBackgroundEffect()
                 .padding(.bottom, 24)
@@ -139,22 +146,24 @@ struct TransportBar: View {
     /// Opens the screen-settings sheet (window) — nil inside the cinema screen, where the
     /// panel has its own size/distance controls.
     var onScreenSettings: (() -> Void)? = nil
+    /// Called on any control interaction so the host resets its auto-hide timer.
+    var onInteract: () -> Void = {}
 
     var body: some View {
         VStack(spacing: 10) {
-            Scrubber(coordinator: playback.coordinator, timemodel: playback.coordinator.timemodel)
+            Scrubber(coordinator: playback.coordinator, timemodel: playback.coordinator.timemodel, onInteract: onInteract)
             HStack(spacing: 18) {
-                Button { playback.coordinator.skip(interval: -10) } label: { Image(systemName: "gobackward.10") }
-                Button { playback.togglePlayPause() } label: {
+                Button { onInteract(); playback.coordinator.skip(interval: -10) } label: { Image(systemName: "gobackward.10") }
+                Button { onInteract(); playback.togglePlayPause() } label: {
                     Image(systemName: playback.state.isPlaying ? "pause.fill" : "play.fill")
                 }
                 .font(.title)
-                Button { playback.coordinator.skip(interval: 30) } label: { Image(systemName: "goforward.30") }
+                Button { onInteract(); playback.coordinator.skip(interval: 30) } label: { Image(systemName: "goforward.30") }
                 if playback.state == .buffering { ProgressView().controlSize(.small) }
                 Spacer()
-                AudioTrackMenu(playback: playback)
+                AudioTrackMenu(playback: playback, onInteract: onInteract)
                 BassLevelMenu()
-                SubtitleMenu(model: playback.coordinator.subtitleModel, coordinator: playback.coordinator, externalURLs: item.subtitleURLs)
+                SubtitleMenu(model: playback.coordinator.subtitleModel, coordinator: playback.coordinator, externalURLs: item.subtitleURLs, onInteract: onInteract)
                 SubtitleSizeMenu()
                 speedMenu
                 Divider().frame(height: 24)
@@ -164,7 +173,7 @@ struct TransportBar: View {
                 }
                 ImmersiveScreenToggle(compact: true)
                 if let onScreenSettings {
-                    Button(action: onScreenSettings) { Image(systemName: "slider.horizontal.3") }
+                    Button { onInteract(); onScreenSettings() } label: { Image(systemName: "slider.horizontal.3") }
                         .help("Picture and subtitles")
                 }
             }
@@ -177,7 +186,7 @@ struct TransportBar: View {
         Menu {
             Picker("Speed", selection: Binding(
                 get: { playback.coordinator.playbackRate },
-                set: { playback.coordinator.playbackRate = $0 }
+                set: { onInteract(); playback.coordinator.playbackRate = $0 }
             )) {
                 ForEach([0.5, 0.75, 1.0, 1.25, 1.5, 2.0] as [Float], id: \.self) { r in
                     Text(r == 1 ? "Normal" : String(format: "%g×", r)).tag(r)
@@ -246,18 +255,24 @@ struct BassStatusChip: View {
 
 private struct AudioTrackMenu: View {
     @ObservedObject var playback: PlaybackController
+    var onInteract: () -> Void = {}
+    @State private var selectionRev = 0
 
     private var tracks: [MediaPlayerTrack] {
         _ = playback.state   // re-evaluate when the player state changes (tracks appear at readyToPlay)
+        _ = selectionRev     // re-evaluate immediately when a track is picked
         return playback.coordinator.playerLayer?.player.tracks(mediaType: .audio) ?? []
     }
 
     var body: some View {
+        let _ = selectionRev
         Menu {
             if tracks.isEmpty { Text("No audio tracks yet") }
             ForEach(tracks, id: \.trackID) { track in
                 Button {
+                    onInteract()
                     playback.coordinator.playerLayer?.player.select(track: track)
+                    selectionRev &+= 1
                     DiagLog.log("audio → \(track.trackID) \(track.name)", "player")
                 } label: {
                     if track.isEnabled { Label(label(track), systemImage: "checkmark") } else { Text(label(track)) }
@@ -366,6 +381,7 @@ private struct SubtitleMenu: View {
     @ObservedObject var model: SubtitleModel
     let coordinator: KSVideoPlayer.Coordinator
     var externalURLs: [URL] = []
+    var onInteract: () -> Void = {}
 
     var body: some View {
         Menu {
@@ -405,11 +421,14 @@ private struct SubtitleMenu: View {
     }
 
     private func select(_ info: (any SubtitleInfo)?) {
-        model.selectedSubtitleInfo = info
-        // Image subtitles (PGS/VobSub) are decoded by the player, so the track must be selected there.
+        onInteract()
+        // Select on the player BEFORE setting selectedSubtitleInfo: setting selectedSubtitleInfo
+        // flips track.isEnabled = true, which would make MEPlayerItem.select(track:) return early
+        // without seeking to re-demux discarded image-subtitle (PGS/VobSub) packets.
         if let track = info as? MediaPlayerTrack {
             coordinator.playerLayer?.player.select(track: track)
         }
+        model.selectedSubtitleInfo = info
         DiagLog.log("subtitle → \(info?.name ?? "off")", "player")
     }
 }
@@ -476,6 +495,7 @@ struct SubtitleSizeMenu: View {
 struct Scrubber: View {
     let coordinator: KSVideoPlayer.Coordinator
     @ObservedObject var timemodel: ControllerTimeModel
+    var onInteract: () -> Void = {}
     @State private var dragging = false
     @State private var dragValue: Double = 0
 
@@ -484,9 +504,11 @@ struct Scrubber: View {
             Text(Self.clock(dragging ? Int(dragValue) : timemodel.currentTime)).monospacedDigit()
             Slider(value: Binding(
                 get: { dragging ? dragValue : Double(timemodel.currentTime) },
-                set: { dragValue = $0 }
+                set: { dragValue = $0; onInteract() }
             ), in: 0...Double(max(1, timemodel.totalTime))) { editing in
+                if editing { dragValue = Double(timemodel.currentTime) }
                 dragging = editing
+                onInteract()
                 if !editing { coordinator.seek(time: dragValue) }
             }
             Text(Self.clock(timemodel.totalTime)).monospacedDigit().foregroundStyle(.secondary)

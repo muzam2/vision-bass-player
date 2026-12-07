@@ -43,8 +43,9 @@ public struct DoviMetadata: Sendable {
     }
 
     /// Build from FFmpeg's AV_FRAME_DATA_DOVI_METADATA side data.
-    /// `blCompatibilityId` comes from the stream's dvcC/dvvC (0 = profile 5 style, needs mapping).
-    public init?(avMetadata data: UnsafePointer<AVDOVIMetadata>, profile: Int, blCompatibilityId: Int) {
+    /// `blCompatibilityId` comes from the stream's dvcC/dvvC (0 = profile 5 style, needs mapping;
+    /// nil when container config is absent, in which case we fall back to `bl_video_full_range_flag`).
+    public init?(avMetadata data: UnsafePointer<AVDOVIMetadata>, profile: Int, blCompatibilityId: Int?) {
         guard let header = av_dovi_get_header(data),
               let mapping = av_dovi_get_mapping(data),
               let color = av_dovi_get_color(data)
@@ -52,8 +53,8 @@ public struct DoviMetadata: Sendable {
 
         let h = header.pointee
         let blBitDepth = Int(h.bl_bit_depth)
-        let pivotScale = Float((1 << max(1, blBitDepth)) - 1)
-        let coefScale = Float(1 << Int(h.coef_log2_denom))
+        let pivotScale = Float((1 << min(16, max(1, blBitDepth))) - 1)
+        let coefScale = Float(1 << min(30, max(0, Int(h.coef_log2_denom))))
 
         var v = [Float](repeating: 0, count: Layout.count)
 
@@ -62,7 +63,7 @@ public struct DoviMetadata: Sendable {
             Array($0.bindMemory(to: AVDOVIReshapingCurve.self).prefix(3))
         }
         for (c, curve) in curves.enumerated() {
-            let n = Int(curve.num_pivots)
+            let n = min(9, max(0, Int(curve.num_pivots)))
             v[Layout.numPivots + c] = Float(n)
             let pivots: [UInt16] = withUnsafeBytes(of: curve.pivots) { Array($0.bindMemory(to: UInt16.self).prefix(9)) }
             for i in 0..<9 { v[Layout.pivots + c * 9 + i] = Float(pivots[i]) / pivotScale }
@@ -81,7 +82,7 @@ public struct DoviMetadata: Sendable {
                 for k in 0..<3 {
                     v[Layout.polyCoef + (c * 8 + p) * 3 + k] = k <= order ? Float(polyCoef[p * 3 + k]) / coefScale : 0
                 }
-                v[Layout.mmrOrder + c * 8 + p] = Float(mmrOrder[p])
+                v[Layout.mmrOrder + c * 8 + p] = Float(min(3, max(0, Int(mmrOrder[p]))))
                 v[Layout.mmrConstant + c * 8 + p] = Float(mmrConstant[p]) / coefScale
                 for o in 0..<3 {
                     for j in 0..<7 {
@@ -107,6 +108,11 @@ public struct DoviMetadata: Sendable {
         self.blBitDepth = blBitDepth
         self.signalFullRange = h.bl_video_full_range_flag != 0
         // Profile 5 (and any stream whose base layer isn't HDR10/HLG/SDR compatible) needs the mapping.
-        self.needsMapping = blCompatibilityId == 0 || profile == 5
+        // Without container dvcC/dvvC, fall back to full-range IPT-PQ-C2 flag so P7/P8 aren't misrouted.
+        if let blCompatibilityId {
+            self.needsMapping = blCompatibilityId == 0 || profile == 5
+        } else {
+            self.needsMapping = profile == 5 || h.bl_video_full_range_flag != 0
+        }
     }
 }

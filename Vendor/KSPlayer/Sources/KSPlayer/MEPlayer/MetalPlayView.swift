@@ -410,6 +410,13 @@ extension MetalPlayView {
             shared.noteFrame(frame, pixelBuffer: nil)
             renderStats.presented += 1
             frameSink?(frame, pixelBuffer, cmtime)
+            if window == nil && frameSink != nil {
+                if formatDescription == nil || !pixelBuffer.matche(formatDescription: formatDescription!) {
+                    formatDescription = pixelBuffer.formatDescription
+                }
+                renderSource?.setVideo(time: cmtime, position: frame.position)
+                return
+            }
             if dovi == nil, let pixelBuffer = pixelBuffer.cvPixelBuffer, options.isUseDisplayLayer() {
                 if displayView.isHidden {
                     displayView.isHidden = false
@@ -452,11 +459,27 @@ extension MetalPlayView {
     private func checkFormatDescription(pixelBuffer: PixelBufferProtocol) {
         if formatDescription == nil || !pixelBuffer.matche(formatDescription: formatDescription!) {
             if formatDescription != nil {
+                let wasHidden = displayView.isHidden
                 displayView.removeFromSuperview()
                 displayView = AVSampleBufferDisplayView()
-                displayView.frame = frame
+                displayView.frame = bounds
+                displayView.isHidden = wasHidden
                 displayView.displayLayer.contentsRect = contentsCrop
-                addSubview(displayView)
+                switch contentMode {
+                case .scaleToFill:
+                    displayView.displayLayer.videoGravity = .resize
+                case .scaleAspectFit, .center:
+                    displayView.displayLayer.videoGravity = .resizeAspect
+                case .scaleAspectFill:
+                    displayView.displayLayer.videoGravity = .resizeAspectFill
+                default:
+                    break
+                }
+                #if canImport(UIKit)
+                insertSubview(displayView, belowSubview: metalView)
+                #else
+                addSubview(displayView, positioned: .below, relativeTo: metalView)
+                #endif
             }
             formatDescription = pixelBuffer.formatDescription
         }

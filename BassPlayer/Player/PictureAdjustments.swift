@@ -34,7 +34,15 @@ final class PictureAdjustments: ObservableObject, @unchecked Sendable {
     @Published var values: Values {
         didSet {
             lock.lock(); snapshot = values; lock.unlock()
-            if let data = try? JSONEncoder().encode(values) { UserDefaults.standard.set(data, forKey: Self.key) }
+            saveWorkItem?.cancel()
+            let toSave = values
+            let work = DispatchWorkItem {
+                if let data = try? JSONEncoder().encode(toSave) {
+                    UserDefaults.standard.set(data, forKey: Self.key)
+                }
+            }
+            saveWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(200), execute: work)
         }
     }
 
@@ -47,6 +55,9 @@ final class PictureAdjustments: ObservableObject, @unchecked Sendable {
         didSet {
             lock.lock(); upscaleSnapshot = upscaleFilms; lock.unlock()
             UserDefaults.standard.set(upscaleFilms, forKey: "picture.upscaleFilms")
+            if !upscaleFilms {
+                releaseFilmUpscaler?()
+            }
         }
     }
     var upscaleFilmsNow: Bool { lock.lock(); defer { lock.unlock() }; return upscaleSnapshot }
@@ -57,6 +68,8 @@ final class PictureAdjustments: ObservableObject, @unchecked Sendable {
     private static let key = "picture.adjust"
     private let lock = NSLock()
     private var snapshot: Values
+    private var saveWorkItem: DispatchWorkItem?
+    private var releaseFilmUpscaler: (() -> Void)?
 
     private init() {
         var v = Values()
@@ -80,10 +93,28 @@ final class PictureAdjustments: ObservableObject, @unchecked Sendable {
         var upscale: (CVPixelBuffer) -> CVPixelBuffer? = { _ in nil }
         #if canImport(MetalFX)
         if #available(visionOS 1.0, tvOS 27.1, iOS 16.0, macOS 13.0, *) {
-            let upscaler = RemotePlayUpscaler(label: "film")
+            // Allocate lazily on the first upscaled frame so turning upscaling off costs zero GPU
+            // memory/CIContext overhead, and release pools when switched off.
+            let upscalerLock = NSLock()
+            var filmUpscaler: RemotePlayUpscaler?
+            var initFailed = false
+            releaseFilmUpscaler = {
+                upscalerLock.lock()
+                let u = filmUpscaler
+                upscalerLock.unlock()
+                u?.releaseResources()
+            }
             upscale = { [weak self] pb in
                 guard let self, self.upscaleFilmsNow else { return nil }
-                return upscaler?.upscale(pb)
+                upscalerLock.lock()
+                var u = filmUpscaler
+                if u == nil && !initFailed {
+                    u = RemotePlayUpscaler(label: "film")
+                    filmUpscaler = u
+                    if u == nil { initFailed = true }
+                }
+                upscalerLock.unlock()
+                return u?.upscale(pb)
             }
         }
         #endif
@@ -151,29 +182,32 @@ final class PictureProcessor: @unchecked Sendable {
     /// pixel format Core Image can't write).
     func process(_ src: CVPixelBuffer, _ v: PictureAdjustments.Values) -> CVPixelBuffer? {
         guard !v.isNeutral, !Self.isApplied(src) else { return nil }
-        let inFormat = CVPixelBufferGetPixelFormatType(src)
-        lock.lock(); defer { lock.unlock() }
-        guard let outFormat = Self.outputFormat(for: inFormat) else {
-            if loggedFormats.insert(inFormat).inserted {
-                DiagLog.log("picture adjustment (\(label)): pixel format '\(pixelFormatName(inFormat))' not supported; shown unadjusted", "picture")
+        return autoreleasepool {
+            let inFormat = CVPixelBufferGetPixelFormatType(src)
+            lock.lock(); defer { lock.unlock() }
+            guard let outFormat = Self.outputFormat(for: inFormat) else {
+                if loggedFormats.insert(inFormat).inserted {
+                    DiagLog.log("picture adjustment (\(label)): pixel format '\(pixelFormatName(inFormat))' not supported; shown unadjusted", "picture")
+                }
+                return nil
             }
-            return nil
+            let w = CVPixelBufferGetWidth(src), h = CVPixelBufferGetHeight(src)
+            guard let dst = dequeue(width: w, height: h, format: outFormat) else { return nil }
+            CVBufferRemoveAllAttachments(dst)
+            CVBufferPropagateAttachments(src, dst)
+            var colorSpace: CGColorSpace?
+            if let attachments = CVBufferCopyAttachments(src, .shouldPropagate) {
+                colorSpace = CVImageBufferCreateColorSpaceFromAttachments(attachments)?.takeRetainedValue()
+            }
+            let image = PictureFilter.apply(v, to: CIImage(cvPixelBuffer: src))
+            context.render(image, to: dst, bounds: CGRect(x: 0, y: 0, width: w, height: h), colorSpace: colorSpace)
+            Self.markApplied(dst)
+            if !loggedOn {
+                loggedOn = true
+                DiagLog.log("picture adjustment (\(label)) on: \(w)x\(h) '\(pixelFormatName(inFormat))'", "picture")
+            }
+            return dst
         }
-        let w = CVPixelBufferGetWidth(src), h = CVPixelBufferGetHeight(src)
-        guard let dst = dequeue(width: w, height: h, format: outFormat) else { return nil }
-        CVBufferPropagateAttachments(src, dst)
-        var colorSpace: CGColorSpace?
-        if let attachments = CVBufferCopyAttachments(src, .shouldPropagate) {
-            colorSpace = CVImageBufferCreateColorSpaceFromAttachments(attachments)?.takeRetainedValue()
-        }
-        let image = PictureFilter.apply(v, to: CIImage(cvPixelBuffer: src))
-        context.render(image, to: dst, bounds: CGRect(x: 0, y: 0, width: w, height: h), colorSpace: colorSpace)
-        Self.markApplied(dst)
-        if !loggedOn {
-            loggedOn = true
-            DiagLog.log("picture adjustment (\(label)) on: \(w)x\(h) '\(pixelFormatName(inFormat))'", "picture")
-        }
-        return dst
     }
 
     /// Core Image writes plain 8- and 10-bit 4:2:0 and BGRA. VideoToolbox's lossless/lossy

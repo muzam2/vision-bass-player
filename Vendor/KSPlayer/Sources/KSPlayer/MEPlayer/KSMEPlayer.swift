@@ -485,7 +485,15 @@ extension KSMEPlayer: MediaPlayerProtocol {
     public func select(track: some MediaPlayerTrack) {
         let isSeek = playerItem.select(track: track)
         if isSeek {
-            audioOutput.flush()
+            let previousState = playbackState
+            seek(time: currentPlaybackTime) { [weak self] _ in
+                guard let self, self.playbackState == .seeking else { return }
+                if previousState == .playing {
+                    self.play()
+                } else if previousState == .paused {
+                    self.pause()
+                }
+            }
         }
     }
 }

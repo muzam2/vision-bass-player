@@ -155,13 +155,49 @@ public class KSSubtitle {
 extension KSSubtitle: KSSubtitleProtocol {
     /// Search for target group for time
     public func search(for time: TimeInterval) -> [SubtitlePart] {
-        var result = [SubtitlePart]()
-        for part in parts {
-            if part == time {
-                result.append(part)
-            } else if part.start > time {
-                break
+        guard !parts.isEmpty else { return [] }
+        if let hit = parts.binarySearch(key: time) {
+            var start = hit
+            var missRun = 0
+            while start > 0 {
+                let prev = start - 1
+                if parts[prev] == time {
+                    start = prev
+                    missRun = 0
+                } else {
+                    missRun += 1
+                    if missRun >= 16 { break }
+                    start = prev
+                }
             }
+            var result = [SubtitlePart]()
+            var i = start
+            while i < parts.count {
+                let part = parts[i]
+                if part == time {
+                    result.append(part)
+                } else if part.start > time {
+                    break
+                }
+                i += 1
+            }
+            return result
+        }
+        // Fallback when binarySearch landed on a shorter finished cue nested inside an overlapping longer cue.
+        var lo = 0
+        var hi = parts.count
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if parts[mid].start <= time {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        var result = [SubtitlePart]()
+        let floor = max(0, lo - 16)
+        for i in floor ..< lo where parts[i] == time {
+            result.append(parts[i])
         }
         return result
     }
@@ -221,7 +257,7 @@ extension Collection where Element: NumericComparable {
             if self[midIndex] == key {
                 return midIndex
             } else if self[midIndex] < key {
-                lowerBound = index(lowerBound, offsetBy: 1)
+                lowerBound = index(midIndex, offsetBy: 1)
             } else {
                 upperBound = midIndex
             }

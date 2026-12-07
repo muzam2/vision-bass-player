@@ -174,7 +174,6 @@ final class FFmpegSession: ObservableObject {
     private var reportedStart = false
     private var lastKnownPosition: Double = 0
     private var lastKnownDuration: Double = 0
-    private var sleepFired = false
 
     private lazy var doviRenderer = DoviFrameRenderer()
 
@@ -198,12 +197,18 @@ final class FFmpegSession: ObservableObject {
         guard sinkView !== view else { return }
         sinkView = view
         view.frameSink = { [weak self] frame, pixelBuffer, time in
-            guard let push = ImmersiveScreenBridge.shared.pushFrame else { return }
-            var dovi: MTLTexture?
             if DoviFrameRenderer.needsMapping(frame), let self {
-                dovi = self.doviRenderer.render(frame: frame)
+                if let pushDovi = ImmersiveScreenBridge.shared.pushDoviFrame {
+                    pushDovi(frame, self.doviRenderer, time)
+                    return
+                }
+                guard let push = ImmersiveScreenBridge.shared.pushFrame else { return }
+                let dovi = self.doviRenderer.render(frame: frame)
+                push(pixelBuffer, time, dovi)
+                return
             }
-            push(pixelBuffer, time, dovi)
+            guard let push = ImmersiveScreenBridge.shared.pushFrame else { return }
+            push(pixelBuffer, time, nil)
         }
         DiagLog.log("frame sink installed", "player")
     }
@@ -214,7 +219,7 @@ final class FFmpegSession: ObservableObject {
     private func applyFramePacing() {
         guard let view = (coordinator?.playerLayer?.player as? KSMEPlayer)?.videoOutput as? MetalPlayView else { return }
         // The cinema screen is fed through the frame sink, which timestamped mode bypasses.
-        let cinemaOpen = ImmersiveScreenBridge.shared.pushFrame != nil
+        let cinemaOpen = ImmersiveScreenBridge.shared.pushFrame != nil || ImmersiveScreenBridge.shared.pushDoviFrame != nil
         let wanted = FramePacing.wantsTimestamped
         let request: MetalPlayView.PresentationMode = wanted && !cinemaOpen ? .timestamped : .displayLink
         if view.requestedPresentationMode != request { view.requestedPresentationMode = request }
@@ -237,12 +242,8 @@ final class FFmpegSession: ObservableObject {
         pacingProbe = "mode=\(view.activePresentationMode.rawValue) handed=\(view.framesHandedOver) render=\(lastRenderLine)"
     }
 
-    /// Human-readable Dolby Vision status for the UI.
-    var doviStatus: String? {
-        guard let me = coordinator?.playerLayer?.player as? KSMEPlayer, let view = me.videoOutput as? MetalPlayView,
-              let frame = view.currentFrame, let d = frame.dovi else { return nil }
-        return d.needsMapping ? "DV P\(d.profile) mapped" : "DV P\(d.profile) base layer"
-    }
+    /// Human-readable Dolby Vision status for the UI. Updated in `poll()` on change.
+    @Published private(set) var doviStatus: String?
 
     /// True once KSPlayer's MVC decoder has produced a stereo pair: frames are then full
     /// side-by-side whatever the item's declared format says.
@@ -344,7 +345,7 @@ final class FFmpegSession: ObservableObject {
         sponsorSkipper = SponsorSkipper()
         finished = false
         reportedStart = false
-        sleepFired = false
+        doviStatus = nil
         stallFrameCount = -1
         stallRecoveries = []
         mainProbe.start()
@@ -408,10 +409,17 @@ final class FFmpegSession: ObservableObject {
         sponsorSkipper.segments = segments
     }
 
+    /// Run one poll immediately (e.g. right after `makeView` so `frameSink` is bound without a 0.5 s gap).
+    func pollNow() {
+        poll()
+    }
+
     func stop() {
         pollTimer?.invalidate()
         pollTimer = nil
         mainProbe.stop()
+        sinkView?.frameSink = nil
+        sinkView = nil
         ImmersiveScreenBridge.shared.consumerChanged = nil
         tap.detach()
         tapInstalled = false
@@ -447,8 +455,7 @@ final class FFmpegSession: ObservableObject {
             finished = true
             library.savePosition(lastKnownDuration, duration: lastKnownDuration, for: item)
         }
-        if let end = library.sleepTimerEnd, now >= end, !sleepFired {
-            sleepFired = true
+        if let end = library.sleepTimerEnd, now >= end {
             layer.pause()
             library.sleepTimerEnd = nil
         }
@@ -584,7 +591,13 @@ final class FFmpegSession: ObservableObject {
             options.seekSnap = snap
         }
         guard let me = player as? KSMEPlayer else { return }
-        if let view = me.videoOutput as? MetalPlayView { installFrameSink(on: view) }
+        if let view = me.videoOutput as? MetalPlayView {
+            installFrameSink(on: view)
+            let dv: String? = view.currentFrame?.dovi.map {
+                $0.needsMapping ? "DV P\($0.profile) mapped" : "DV P\($0.profile) base layer"
+            }
+            if doviStatus != dv { doviStatus = dv }
+        }
         applyFramePacing()
         watchForVideoStall(layer: layer, player: me)
         logRenderStats(layer: layer, player: me)
@@ -628,16 +641,16 @@ struct FFmpegPlayerView: View {
 
     @EnvironmentObject private var bassLink: BassLink
     @EnvironmentObject private var library: LibraryStore
+    @EnvironmentObject private var playback: PlaybackController
     @AppStorage("bass.leadMs") private var leadMs: Int = 0
     #if os(visionOS)
     @EnvironmentObject private var immersive: ImmersiveScreenModel
     #endif
 
-    private var playback: PlaybackController { library.playback }
-
     private var immersiveStereoActive: Bool {
         #if os(visionOS)
-        return immersive.isOpen && (library.effectiveStereo(for: item).isPacked || playback.session?.mvcStereo == true)
+        let eff = library.effectiveStereo(for: item)
+        return immersive.isOpen && (eff.isPacked || eff == .mvcPacked || playback.session?.mvcStereo == true)
         #else
         return false
         #endif
@@ -665,6 +678,7 @@ struct FFmpegPlayerView: View {
             ImmersiveScreenBridge.shared.avPlayer = nil
         }
         .onDisappear {
+            guard playback.item?.id == item.id else { return }
             if playback.detachedForImmersive {
                 DiagLog.log("player window dismissed for the cinema screen; playback continues", "player")
                 return
@@ -724,6 +738,14 @@ final class ImmersiveScreenBridge {
     var pushFrame: ((PixelBufferProtocol, CMTime, MTLTexture?) -> Void)? {
         didSet {
             if (pushFrame == nil) != (oldValue == nil) { consumerChanged?() }
+        }
+    }
+
+    /// Single-pass Dolby Vision profile 5 entry point set by the cinema screen while it is open:
+    /// renders directly into a pooled `ARGB2101010LEPacked` `CVPixelBuffer`'s Metal texture.
+    var pushDoviFrame: ((VideoVTBFrame, DoviFrameRenderer, CMTime) -> Void)? {
+        didSet {
+            if (pushDoviFrame == nil) != (oldValue == nil) { consumerChanged?() }
         }
     }
 
