@@ -45,8 +45,18 @@ final class BassEngineTap {
             }
             return
         }
-        self.engine = enginePlayer.engine
+        if self.engine !== enginePlayer.engine {
+            if let oldEngine = self.engine, tapInstalled {
+                oldEngine.mainMixerNode.removeTap(onBus: 0)
+                let s = extractor.stats()
+                DiagLog.log("tap moved off old engine after \(s.buffers) buffers / \(s.packets) packets", "bass")
+            }
+            tapInstalled = false
+            self.enginePlayer?.leadDelay = 0
+            self.engine = enginePlayer.engine
+        }
         if self.enginePlayer !== enginePlayer {
+            self.enginePlayer?.leadDelay = 0
             self.enginePlayer = enginePlayer
             reportedNoLead = false
         }

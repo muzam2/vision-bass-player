@@ -20,6 +20,7 @@
 #include <Arduino.h>
 #include <NimBLEDevice.h>
 #include <driver/i2s.h>
+#include <math.h>
 // Arduino core 3.3+ frees the Bluetooth controller's memory in initArduino() unless a BLE
 // library registers itself through this header. NimBLE-Arduino 1.4.x predates that scheme, so
 // the firmware registers instead; without it esp_bt_controller_init() returns
@@ -30,6 +31,10 @@
 #endif
 #ifdef BOARD_A1S
 #include <Wire.h>
+#endif
+
+#ifndef CONFIG_BT_NIMBLE_MAX_CONNECTIONS
+#define CONFIG_BT_NIMBLE_MAX_CONNECTIONS 2
 #endif
 
 // ---------- Pins ----------
@@ -54,6 +59,7 @@ static const uint32_t IN_RATE        = 1000;     // Hz, from the headset
 #ifndef OUT_RATE
 #define OUT_RATE 8000                            // Hz, to the DAC (PCM5102A minimum)
 #endif
+static_assert(OUT_RATE % IN_RATE == 0, "OUT_RATE must be an integer multiple of IN_RATE");
 static const int      UPSAMPLE       = OUT_RATE / IN_RATE;
 static const int      SAMPLES_PER_PKT = 20;
 static const int      PKT_HEADER     = 7;
@@ -61,9 +67,10 @@ static const int      PKT_SIZE       = PKT_HEADER + SAMPLES_PER_PKT * 2;
 static const uint8_t  PKT_MAGIC      = 0xB5;
 
 // ---------- Buffering ----------
-static const int      RING_SIZE      = 8192;     // samples (8 s at 1 kHz); power of two
-static const int      BASE_JITTER_MS = 60;       // minimum buffer before playing
-static const int      DRIFT_TOLERANCE = 15;      // samples either side of target before nudging
+static const int      RING_SIZE               = 8192; // samples (8 s at 1 kHz); power of two
+static const int      BASE_JITTER_MS          = 60;   // minimum buffer before playing
+static const int      DRIFT_TOLERANCE         = 15;   // samples either side of target before nudging
+static const int      FAST_RETARGET_THRESHOLD = 30;   // slew quickly when live delay changes
 
 // ---------- GATT UUIDs (match BassLink.swift) ----------
 static const char* SVC_UUID    = "7A3B0001-2C4D-4E5F-8A9B-0C1D2E3F4A5B";
@@ -71,32 +78,46 @@ static const char* AUDIO_UUID  = "7A3B0002-2C4D-4E5F-8A9B-0C1D2E3F4A5B";
 static const char* CONFIG_UUID = "7A3B0003-2C4D-4E5F-8A9B-0C1D2E3F4A5B";
 static const char* STATUS_UUID = "7A3B0004-2C4D-4E5F-8A9B-0C1D2E3F4A5B";
 
-// ---------- Shared state ----------
+// ---------- Shared state (guarded by ringMux across Core 0 BLE and Core 1 audioTask) ----------
+static portMUX_TYPE ringMux = portMUX_INITIALIZER_UNLOCKED;
+
 static int16_t  ring[RING_SIZE];
-static volatile uint32_t ringHead = 0;   // written by BLE task
-static volatile uint32_t ringTail = 0;   // read by audio task
-static volatile uint16_t extraDelayMs = 0;
-static volatile bool     muted = false;
-static volatile bool     connected = false;
-static volatile uint16_t statDroppedPkts = 0;
-static volatile uint16_t statUnderruns = 0;
-static volatile uint16_t lastSeq = 0;
-static volatile bool     haveSeq = false;
+static uint32_t ringHead = 0;
+static uint32_t ringTail = 0;
+static uint16_t activeDelayMs = 0;
+static bool     activeMuted = false;
+static bool     connected = false;
+static uint16_t statDroppedPkts = 0;
+static uint16_t statUnderruns = 0;
+static uint16_t lastSeq = 0;
+static bool     haveSeq = false;
+static bool     needRebuffer = true;
+
+// Per-connection config so a second connected device (Vision Pro + Apple TV) does not clobber
+// the active device's delay or mute settings.
+struct ConnConfig {
+  uint16_t connHandle;
+  uint16_t delayMs;
+  bool muted;
+  bool used;
+};
+static ConnConfig connConfigs[CONFIG_BT_NIMBLE_MAX_CONNECTIONS] = {};
 
 static NimBLECharacteristic* statusChar = nullptr;
-static NimBLEServer* bleServer = nullptr;
+static TaskHandle_t loopTaskHandle = nullptr;
+static volatile uint32_t evAudioStarts = 0;
+static volatile uint32_t evAudioUnderruns = 0;
 
 // Source arbitration: two devices (Vision Pro + Apple TV) may both be connected. The one that
 // is currently sending audio owns the ring buffer; another sender takes over only once the
 // current source has been silent for SOURCE_TIMEOUT_MS ("last one to press play wins").
 static const uint32_t SOURCE_TIMEOUT_MS = 1500;
-static volatile uint16_t activeConn = BLE_HS_CONN_HANDLE_NONE;
-static volatile uint32_t lastAudioMs = 0;
+static uint16_t activeConn = BLE_HS_CONN_HANDLE_NONE;
+static uint32_t lastAudioMs = 0;
 
-static inline uint32_t ringFill() { return (ringHead - ringTail) & (RING_SIZE - 1); }
-static inline uint32_t targetFill() { return BASE_JITTER_MS + extraDelayMs; }
+static inline uint32_t ringFillLocked() { return (ringHead - ringTail) & (RING_SIZE - 1); }
 
-static void ringPush(int16_t s) {
+static inline void ringPushLocked(int16_t s) {
   uint32_t next = (ringHead + 1) & (RING_SIZE - 1);
   if (next == ringTail) {                 // full: drop oldest so we stay near real time
     ringTail = (ringTail + 1) & (RING_SIZE - 1);
@@ -105,12 +126,67 @@ static void ringPush(int16_t s) {
   ringHead = next;
 }
 
-static void ringReset() { ringHead = ringTail = 0; haveSeq = false; }
+static inline void ringResetLocked() {
+  ringHead = 0;
+  ringTail = 0;
+  haveSeq = false;
+  needRebuffer = true;
+}
+
+static void applyActiveConnConfigLocked(uint16_t handle) {
+  for (int i = 0; i < CONFIG_BT_NIMBLE_MAX_CONNECTIONS; i++) {
+    if (connConfigs[i].used && connConfigs[i].connHandle == handle) {
+      activeDelayMs = connConfigs[i].delayMs;
+      activeMuted = connConfigs[i].muted;
+      return;
+    }
+  }
+  activeDelayMs = 0;
+  activeMuted = false;
+}
+
+static void setConnConfigLocked(uint16_t handle, uint16_t delayMs, bool mute) {
+  int freeIdx = -1;
+  for (int i = 0; i < CONFIG_BT_NIMBLE_MAX_CONNECTIONS; i++) {
+    if (connConfigs[i].used && connConfigs[i].connHandle == handle) {
+      connConfigs[i].delayMs = delayMs;
+      connConfigs[i].muted = mute;
+      if (handle == activeConn || activeConn == BLE_HS_CONN_HANDLE_NONE) {
+        activeDelayMs = delayMs;
+        activeMuted = mute;
+      }
+      return;
+    }
+    if (!connConfigs[i].used && freeIdx < 0) freeIdx = i;
+  }
+  if (freeIdx >= 0) {
+    connConfigs[freeIdx] = {handle, delayMs, mute, true};
+  }
+  if (handle == activeConn || activeConn == BLE_HS_CONN_HANDLE_NONE) {
+    activeDelayMs = delayMs;
+    activeMuted = mute;
+  }
+}
+
+static void clearConnConfigLocked(uint16_t handle) {
+  for (int i = 0; i < CONFIG_BT_NIMBLE_MAX_CONNECTIONS; i++) {
+    if (connConfigs[i].used && connConfigs[i].connHandle == handle) {
+      connConfigs[i].used = false;
+      connConfigs[i].connHandle = BLE_HS_CONN_HANDLE_NONE;
+      connConfigs[i].delayMs = 0;
+      connConfigs[i].muted = false;
+      return;
+    }
+  }
+}
 
 // ---------- BLE callbacks ----------
 class ServerCB : public NimBLEServerCallbacks {
   void onConnect(NimBLEServer* server, ble_gap_conn_desc* desc) override {
+    if (!desc) return;
+    portENTER_CRITICAL(&ringMux);
     connected = true;
+    portEXIT_CRITICAL(&ringMux);
     // 15 ms connection interval, no latency, 4 s supervision timeout.
     server->updateConnParams(desc->conn_handle, 12, 12, 0, 400);
     Serial.printf("[ble] connected (handle %u, %u total)\n", desc->conn_handle, server->getConnectedCount());
@@ -118,56 +194,88 @@ class ServerCB : public NimBLEServerCallbacks {
     if (server->getConnectedCount() < CONFIG_BT_NIMBLE_MAX_CONNECTIONS) NimBLEDevice::startAdvertising();
   }
   void onDisconnect(NimBLEServer* server, ble_gap_conn_desc* desc) override {
-    if (desc->conn_handle == activeConn) {
+    uint16_t handle = desc ? desc->conn_handle : BLE_HS_CONN_HANDLE_NONE;
+    bool stillConnected = server->getConnectedCount() > 0;
+    portENTER_CRITICAL(&ringMux);
+    clearConnConfigLocked(handle);
+    if (handle == activeConn) {
       activeConn = BLE_HS_CONN_HANDLE_NONE;
-      ringReset();
+      activeDelayMs = 0;
+      activeMuted = false;
+      ringResetLocked();
     }
-    connected = server->getConnectedCount() > 0;
-    Serial.printf("[ble] disconnected (handle %u), advertising\n", desc->conn_handle);
+    connected = stillConnected;
+    portEXIT_CRITICAL(&ringMux);
+    Serial.printf("[ble] disconnected (handle %u), advertising\n", handle);
     NimBLEDevice::startAdvertising();
   }
 };
 
 class AudioCB : public NimBLECharacteristicCallbacks {
   void onWrite(NimBLECharacteristic* c, ble_gap_conn_desc* desc) override {
+    if (!desc) return;
     const std::string& v = c->getValue();
     if (v.size() != PKT_SIZE || (uint8_t)v[0] != PKT_MAGIC) return;
 
+    const uint8_t* p = (const uint8_t*)v.data();
+    uint16_t seq = (uint16_t)(p[1] | (p[2] << 8));
+    uint32_t ts  = (uint32_t)p[3] | ((uint32_t)p[4] << 8) | ((uint32_t)p[5] << 16) | ((uint32_t)p[6] << 24);
+    const uint8_t* s = p + PKT_HEADER;
     uint32_t now = millis();
-    if (desc->conn_handle != activeConn) {
-      bool sourceIdle = (activeConn == BLE_HS_CONN_HANDLE_NONE) || (now - lastAudioMs > SOURCE_TIMEOUT_MS);
-      if (!sourceIdle) return;                 // another device is still playing; ignore
-      activeConn = desc->conn_handle;
-      ringReset();
-      Serial.printf("[ble] audio source -> handle %u\n", activeConn);
+    uint16_t handle = desc->conn_handle;
+    bool switchedSource = false;
+
+    portENTER_CRITICAL(&ringMux);
+    if (handle != activeConn) {
+      bool sourceIdle = (activeConn == BLE_HS_CONN_HANDLE_NONE) || ((uint32_t)(now - lastAudioMs) > SOURCE_TIMEOUT_MS);
+      if (!sourceIdle) {
+        portEXIT_CRITICAL(&ringMux);
+        return;                           // another device is still playing; ignore
+      }
+      activeConn = handle;
+      applyActiveConnConfigLocked(handle);
+      ringResetLocked();
+      switchedSource = true;
+    } else if (((uint32_t)(now - lastAudioMs) > SOURCE_TIMEOUT_MS) || (seq == 0 && ts == 0)) {
+      // Same device started a new stream or resumed after idle: reset sequence tracking cleanly.
+      ringResetLocked();
     }
     lastAudioMs = now;
 
-    const uint8_t* p = (const uint8_t*)v.data();
-    uint16_t seq = p[1] | (p[2] << 8);
     if (haveSeq) {
-      uint16_t expected = lastSeq + 1;
+      uint16_t expected = (uint16_t)(lastSeq + 1);
       if (seq != expected) statDroppedPkts += (uint16_t)(seq - expected);
     }
-    lastSeq = seq; haveSeq = true;
-    const uint8_t* s = p + PKT_HEADER;
+    lastSeq = seq;
+    haveSeq = true;
     for (int i = 0; i < SAMPLES_PER_PKT; i++) {
       int16_t sample = (int16_t)(s[2 * i] | (s[2 * i + 1] << 8));
-      ringPush(sample);
+      ringPushLocked(sample);
+    }
+    portEXIT_CRITICAL(&ringMux);
+
+    if (switchedSource) {
+      Serial.printf("[ble] audio source -> handle %u\n", handle);
     }
   }
 };
 
 class ConfigCB : public NimBLECharacteristicCallbacks {
-  void onWrite(NimBLECharacteristic* c) override {
+  void onWrite(NimBLECharacteristic* c, ble_gap_conn_desc* desc) override {
+    if (!desc) return;
     const std::string& v = c->getValue();
     if (v.size() < 3) return;
     const uint8_t* p = (const uint8_t*)v.data();
-    uint16_t d = p[0] | (p[1] << 8);
+    uint16_t d = (uint16_t)(p[0] | (p[1] << 8));
     if (d > 2000) d = 2000;
-    extraDelayMs = d;
-    muted = p[2] != 0;
-    Serial.printf("[cfg] extraDelay=%u ms mute=%d\n", d, muted);
+    bool m = p[2] != 0;
+    uint16_t handle = desc->conn_handle;
+
+    portENTER_CRITICAL(&ringMux);
+    setConnConfigLocked(handle, d, m);
+    portEXIT_CRITICAL(&ringMux);
+
+    Serial.printf("[cfg] handle=%u extraDelay=%u ms mute=%d\n", handle, d, m ? 1 : 0);
   }
 };
 
@@ -187,7 +295,8 @@ static void i2sSetup() {
 #ifdef BOARD_A1S
   cfg.mclk_multiple = I2S_MCLK_MULTIPLE_256;
 #endif
-  i2s_driver_install(I2S_NUM_0, &cfg, 0, nullptr);
+  esp_err_t err = i2s_driver_install(I2S_NUM_0, &cfg, 0, nullptr);
+  if (err != ESP_OK) Serial.printf("[i2s] driver_install failed: %d\n", (int)err);
 
   i2s_pin_config_t pins = {};
 #ifdef BOARD_A1S
@@ -199,8 +308,10 @@ static void i2sSetup() {
   pins.ws_io_num = PIN_LRCK;
   pins.data_out_num = PIN_DIN;
   pins.data_in_num = I2S_PIN_NO_CHANGE;
-  i2s_set_pin(I2S_NUM_0, &pins);
-  i2s_zero_dma_buffer(I2S_NUM_0);
+  err = i2s_set_pin(I2S_NUM_0, &pins);
+  if (err != ESP_OK) Serial.printf("[i2s] set_pin failed: %d\n", (int)err);
+  err = i2s_zero_dma_buffer(I2S_NUM_0);
+  if (err != ESP_OK) Serial.printf("[i2s] zero_dma_buffer failed: %d\n", (int)err);
 }
 
 // ---------- Output mute (DAC-specific) ----------
@@ -259,69 +370,156 @@ static void codecInit() {
 static void applyMute(bool m) { digitalWrite(PIN_XSMT, m ? LOW : HIGH); }
 #endif
 
+// ---------- Reconstruction LPF (2nd-order Butterworth biquad at OUT_RATE) ----------
+struct BiquadF {
+  float b0 = 1.0f, b1 = 0.0f, b2 = 0.0f, a1 = 0.0f, a2 = 0.0f;
+  float z1 = 0.0f, z2 = 0.0f;
+
+  void setLowPass(float sampleRate, float cutoff, float q) {
+    static constexpr float kPi = 3.14159265358979323846f;
+    float w0 = 2.0f * kPi * cutoff / sampleRate;
+    float alpha = sinf(w0) / (2.0f * q);
+    float cosw0 = cosf(w0);
+    float a0 = 1.0f + alpha;
+    b0 = ((1.0f - cosw0) * 0.5f) / a0;
+    b1 = (1.0f - cosw0) / a0;
+    b2 = ((1.0f - cosw0) * 0.5f) / a0;
+    a1 = (-2.0f * cosw0) / a0;
+    a2 = (1.0f - alpha) / a0;
+    z1 = 0.0f;
+    z2 = 0.0f;
+  }
+
+  inline float process(float x) {
+    float y = b0 * x + z1;
+    z1 = b1 * x - a1 * y + z2;
+    z2 = b2 * x - a2 * y;
+    return y;
+  }
+};
+
 // ---------- Audio task ----------
-// Pops one 1 kHz sample per iteration, emits 8 stereo frames at 8 kHz. i2s_write blocks on the
-// DMA clock, so this loop is paced by the DAC and consumes exactly 1000 samples/s nominal.
+// Pops one 1 kHz sample per iteration, emits UPSAMPLE stereo frames at OUT_RATE. i2s_write blocks
+// on the DMA clock, so this loop is paced by the DAC and consumes exactly 1000 samples/s nominal.
 static void audioTask(void*) {
+  static constexpr float RAMP_STEP = 1.0f / (0.008f * (float)OUT_RATE);  // 8 ms clickless ramp
+  BiquadF reconLpf;
+  reconLpf.setLowPass((float)OUT_RATE, 180.0f, 0.70710678f);
+
   int16_t prev = 0;
   bool playing = false;
   uint32_t silentMs = 0;
   uint32_t iter = 0;
+  float rampGain = 0.0f;
+  bool prevWantMute = true;
   int16_t frames[UPSAMPLE * 2];
   size_t written;
 
   for (;;) {
-    uint32_t fill = ringFill();
-    uint32_t target = targetFill();
     int16_t cur = 0;
     bool haveSample = false;
+    bool isMuted = false;
+    bool isConnected = false;
+    bool startedNow = false;
+    bool underranNow = false;
+
+    portENTER_CRITICAL(&ringMux);
+    if (needRebuffer) {
+      playing = false;
+      needRebuffer = false;
+    }
+    uint32_t fill = ringFillLocked();
+    uint32_t target = BASE_JITTER_MS + activeDelayMs;
+    isMuted = activeMuted;
+    isConnected = connected;
 
     if (!playing) {
-      if (fill >= target) { playing = true; Serial.println("[audio] start"); }
+      if (fill >= target) {
+        playing = true;
+        startedNow = true;
+      }
     }
 
     if (playing) {
       if (fill == 0) {
         playing = false;
         statUnderruns++;
-        Serial.println("[audio] underrun, rebuffering");
+        underranNow = true;
       } else {
         cur = ring[ringTail];
-        ringTail = (ringTail + 1) & (RING_SIZE - 1);
         haveSample = true;
-        // Drift control: once a second, nudge towards target by one sample.
-        if ((++iter % 1000) == 0) {
-          uint32_t f = ringFill();
-          if (f > target + DRIFT_TOLERANCE) {
-            ringTail = (ringTail + 1) & (RING_SIZE - 1);      // skip one (we're running slow)
-          } else if (f + DRIFT_TOLERANCE < target && f > 0) {
-            ringTail = (ringTail - 1) & (RING_SIZE - 1);      // repeat one (we're running fast)
+        iter++;
+        int32_t diff = (int32_t)fill - (int32_t)target;
+        if (diff > FAST_RETARGET_THRESHOLD && (iter % 5) == 0 && fill >= 2) {
+          // Fast slew down when active extraDelayMs decreases (200 ms/s).
+          ringTail = (ringTail + 2) & (RING_SIZE - 1);
+        } else if (diff < -FAST_RETARGET_THRESHOLD && (iter % 5) == 0) {
+          // Fast slew up when active extraDelayMs increases: repeat sample without moving tail back.
+        } else if ((iter % 1000) == 0) {
+          // Crystal drift control: once a second, nudge towards target by one sample.
+          if (diff > DRIFT_TOLERANCE && fill >= 2) {
+            ringTail = (ringTail + 2) & (RING_SIZE - 1);
+          } else if (diff < -DRIFT_TOLERANCE) {
+            // Repeat one sample (we're running fast).
+          } else {
+            ringTail = (ringTail + 1) & (RING_SIZE - 1);
           }
+        } else {
+          ringTail = (ringTail + 1) & (RING_SIZE - 1);
         }
       }
     }
+    portEXIT_CRITICAL(&ringMux);
 
-    if (!haveSample) cur = 0;
-    bool outputSilent = !haveSample || muted || !connected;
+    if (startedNow) evAudioStarts = evAudioStarts + 1;
+    if (underranNow) evAudioUnderruns = evAudioUnderruns + 1;
+
+    bool outputSilent = !haveSample || isMuted || !isConnected;
     if (outputSilent) {
-      silentMs++;
-      cur = 0;
+      if (silentMs <= 500) silentMs++;
+      // Hold prev while ramping out so underrun/mute does not produce a step click.
+      cur = (rampGain > 0.0f) ? prev : 0;
     } else {
       silentMs = 0;
     }
-    // Soft-mute the DAC after half a second of silence; un-mute as soon as audio flows.
-    wantMute = (silentMs > 500 || muted);
-#ifndef BOARD_A1S
-    applyMute(wantMute);            // GPIO is cheap enough to do here
-#endif
 
-    // Linear interpolation prev → cur across 8 output frames, duplicated to L and R.
-    for (int k = 0; k < UPSAMPLE; k++) {
-      int32_t v = prev + ((int32_t)(cur - prev) * (k + 1)) / UPSAMPLE;
-      frames[2 * k] = (int16_t)v;
-      frames[2 * k + 1] = (int16_t)v;
+    // Soft-mute the DAC after half a second of silence (once ramped out); un-mute immediately on audio.
+    bool nextMute = (silentMs > 500 || (isMuted && rampGain <= 0.0f));
+    wantMute = nextMute;
+    if (nextMute != prevWantMute) {
+      prevWantMute = nextMute;
+#ifndef BOARD_A1S
+      applyMute(nextMute);            // GPIO is cheap enough to do here
+#else
+      if (loopTaskHandle) xTaskNotifyGive(loopTaskHandle);
+#endif
     }
-    prev = cur;
+
+    // Linear interpolation prev → cur across UPSAMPLE output frames, followed by 180 Hz
+    // reconstruction LPF and 8 ms clickless gain ramp, duplicated to L and R.
+    float fPrev = (float)prev;
+    float fDiff = (float)(cur - prev);
+    for (int k = 0; k < UPSAMPLE; k++) {
+      if (outputSilent) {
+        if (rampGain > 0.0f) {
+          rampGain -= RAMP_STEP;
+          if (rampGain < 0.0f) rampGain = 0.0f;
+        }
+      } else {
+        if (rampGain < 1.0f) {
+          rampGain += RAMP_STEP;
+          if (rampGain > 1.0f) rampGain = 1.0f;
+        }
+      }
+      float interp = fPrev + fDiff * ((float)(k + 1) / (float)UPSAMPLE);
+      float filtered = reconLpf.process(interp) * rampGain;
+      if (filtered > 32767.0f) filtered = 32767.0f;
+      else if (filtered < -32767.0f) filtered = -32767.0f;
+      int16_t out = (int16_t)filtered;
+      frames[2 * k] = out;
+      frames[2 * k + 1] = out;
+    }
+    prev = (outputSilent && rampGain <= 0.0f) ? 0 : cur;
     i2s_write(I2S_NUM_0, frames, sizeof(frames), &written, portMAX_DELAY);
   }
 }
@@ -337,7 +535,6 @@ void setup() {
   NimBLEDevice::setMTU(247);
 
   NimBLEServer* server = NimBLEDevice::createServer();
-  bleServer = server;
   server->advertiseOnDisconnect(false);      // we restart advertising ourselves
   server->setCallbacks(new ServerCB());
 
@@ -345,8 +542,12 @@ void setup() {
   NimBLECharacteristic* audio = svc->createCharacteristic(AUDIO_UUID, NIMBLE_PROPERTY::WRITE_NR);
   audio->setCallbacks(new AudioCB());
   NimBLECharacteristic* config = svc->createCharacteristic(CONFIG_UUID, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::READ);
+  uint8_t zeroCfg[3] = {0, 0, 0};
+  config->setValue(zeroCfg, sizeof(zeroCfg));
   config->setCallbacks(new ConfigCB());
   statusChar = svc->createCharacteristic(STATUS_UUID, NIMBLE_PROPERTY::NOTIFY | NIMBLE_PROPERTY::READ);
+  uint8_t zeroStatus[6] = {0, 0, 0, 0, 0, 0};
+  statusChar->setValue(zeroStatus, sizeof(zeroStatus));
   svc->start();
 
   NimBLEAdvertising* adv = NimBLEDevice::getAdvertising();
@@ -356,26 +557,50 @@ void setup() {
   adv->setMaxInterval(64);   // 40 ms
   adv->start();
 
+  loopTaskHandle = xTaskGetCurrentTaskHandle();
   xTaskCreatePinnedToCore(audioTask, "audio", 4096, nullptr, configMAX_PRIORITIES - 2, nullptr, 1);
   Serial.println("[boot] BassSub advertising");
 }
 
 void loop() {
   static uint32_t lastStatus = 0;
+  static uint32_t printedStarts = 0;
+  static uint32_t printedUnderruns = 0;
   uint32_t now = millis();
+
 #ifdef BOARD_A1S
-  applyMute(wantMute);              // I²C write; done here, not on the audio task
+  applyMute(wantMute);              // I²C write; done here, woken promptly by audioTask
 #endif
-  if (connected && statusChar && now - lastStatus >= 500) {
-    lastStatus = now;
-    uint16_t fill = (uint16_t)ringFill();
-    uint8_t buf[6] = {
-      (uint8_t)(fill & 0xFF), (uint8_t)(fill >> 8),
-      (uint8_t)(statDroppedPkts & 0xFF), (uint8_t)(statDroppedPkts >> 8),
-      (uint8_t)(statUnderruns & 0xFF), (uint8_t)(statUnderruns >> 8),
-    };
-    statusChar->setValue(buf, sizeof(buf));
-    statusChar->notify();
+
+  uint32_t s = evAudioStarts;
+  if (s != printedStarts) {
+    printedStarts = s;
+    Serial.println("[audio] start");
   }
-  delay(50);
+  uint32_t u = evAudioUnderruns;
+  if (u != printedUnderruns) {
+    printedUnderruns = u;
+    Serial.println("[audio] underrun, rebuffering");
+  }
+
+  if (statusChar && (uint32_t)(now - lastStatus) >= 500) {
+    portENTER_CRITICAL(&ringMux);
+    bool isConn = connected;
+    uint16_t fill = (uint16_t)ringFillLocked();
+    uint16_t dropped = statDroppedPkts;
+    uint16_t underruns = statUnderruns;
+    portEXIT_CRITICAL(&ringMux);
+
+    if (isConn) {
+      lastStatus = now;
+      uint8_t buf[6] = {
+        (uint8_t)(fill & 0xFF), (uint8_t)(fill >> 8),
+        (uint8_t)(dropped & 0xFF), (uint8_t)(dropped >> 8),
+        (uint8_t)(underruns & 0xFF), (uint8_t)(underruns >> 8),
+      };
+      statusChar->setValue(buf, sizeof(buf));
+      statusChar->notify();
+    }
+  }
+  ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(50));
 }

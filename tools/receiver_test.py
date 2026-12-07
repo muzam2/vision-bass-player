@@ -35,11 +35,12 @@ STATUS_UUID = "7a3b0004-2c4d-4e5f-8a9b-0c1d2e3f4a5b"
 PKT_MAGIC = 0xB5
 SAMPLES_PER_PKT = 20          # 20 ms of audio at 1 kHz
 PKT_INTERVAL = 0.020
-EXPECTED_LINES = ("[codec] ES8388 init ok", "[boot] BassSub advertising")
+EXPECTED_LINES_A1S = ("[codec] ES8388 init ok", "[boot] BassSub advertising")
+EXPECTED_LINES_ESP32DEV = ("[boot] BassSub advertising",)
 
 
 # ---------- serial ----------
-def bootlog(port: str, seconds: float) -> int:
+def bootlog(port: str, seconds: float, board: str = "a1s") -> int:
     import serial
 
     ser = serial.Serial()
@@ -65,8 +66,9 @@ def bootlog(port: str, seconds: float) -> int:
     text = buf.decode("utf-8", errors="backslashreplace")
     sys.stdout.write(text)
     print(f"\n--- {len(buf)} bytes in {seconds:.0f} s ---")
+    expected_lines = EXPECTED_LINES_A1S if board == "a1s" else EXPECTED_LINES_ESP32DEV
     ok = True
-    for line in EXPECTED_LINES:
+    for line in expected_lines:
         seen = line in text
         ok &= seen
         print(f"{'seen   ' if seen else 'MISSING'}  {line}")
@@ -132,33 +134,63 @@ async def play(samples: list, delay_ms: int) -> int:
         return 1
 
     statuses = []                 # (bufferFill, droppedPackets, underruns); counters are since power-on
+
+    def on_status(_, d):
+        if len(d) >= 6:
+            statuses.append(struct.unpack("<HHH", bytes(d[:6])))
+
+    baseline = None
+    during = []
+    played = 0.0
+    packets = len(samples) // SAMPLES_PER_PKT
     async with BleakClient(dev) as client:
         print(f"connected, mtu {client.mtu_size}")
-        await client.start_notify(STATUS_UUID, lambda _, d: statuses.append(struct.unpack("<HHH", bytes(d))))
-        await client.write_gatt_char(CONFIG_UUID, struct.pack("<HB", delay_ms, 0), response=True)
+        try:
+            raw = await client.read_gatt_char(STATUS_UUID)
+            if len(raw) >= 6:
+                baseline = struct.unpack("<HHH", bytes(raw[:6]))
+        except Exception:
+            pass
+        await client.start_notify(STATUS_UUID, on_status)
+        if baseline is None:
+            loop = asyncio.get_running_loop()
+            wait_end = loop.time() + 0.7
+            while not statuses and loop.time() < wait_end:
+                await asyncio.sleep(0.05)
+            if statuses:
+                baseline = statuses[-1]
+        statuses.clear()
 
-        loop = asyncio.get_running_loop()
-        t0 = loop.time()
-        packets = len(samples) // SAMPLES_PER_PKT
-        for seq in range(packets):
-            chunk = samples[seq * SAMPLES_PER_PKT:(seq + 1) * SAMPLES_PER_PKT]
-            pkt = struct.pack("<BHI", PKT_MAGIC, seq & 0xFFFF, seq * SAMPLES_PER_PKT) + struct.pack("<20h", *chunk)
-            await client.write_gatt_char(AUDIO_UUID, pkt, response=False)
-            wait = t0 + (seq + 1) * PKT_INTERVAL - loop.time()
-            if wait > 0:
-                await asyncio.sleep(wait)
-        played = loop.time() - t0
-        during = list(statuses)   # the stream ending always adds one underrun; don't count it
-        await asyncio.sleep(1.0)
-        await client.write_gatt_char(CONFIG_UUID, struct.pack("<HB", 0, 0), response=True)
+        try:
+            await client.write_gatt_char(CONFIG_UUID, struct.pack("<HB", delay_ms, 0), response=True)
+            loop = asyncio.get_running_loop()
+            t0 = loop.time()
+            for seq in range(packets):
+                chunk = samples[seq * SAMPLES_PER_PKT:(seq + 1) * SAMPLES_PER_PKT]
+                pkt = struct.pack("<BHI", PKT_MAGIC, seq & 0xFFFF, seq * SAMPLES_PER_PKT) + struct.pack("<20h", *chunk)
+                await client.write_gatt_char(AUDIO_UUID, pkt, response=False)
+                wait = t0 + (seq + 1) * PKT_INTERVAL - loop.time()
+                if wait > 0:
+                    await asyncio.sleep(wait)
+            played = loop.time() - t0
+            during = list(statuses)   # the stream ending always adds one underrun; don't count it
+            await asyncio.sleep(1.0)
+        finally:
+            try:
+                await client.write_gatt_char(CONFIG_UUID, struct.pack("<HB", 0, 0), response=True)
+            except Exception as e:
+                print(f"warning: failed to reset receiver delay to 0: {e}", file=sys.stderr)
 
-    print(f"packets sent: {packets} over {played:.1f} s, peak level {max(abs(s) for s in samples)}/32767")
+    peak = max((abs(s) for s in samples), default=0)
+    print(f"packets sent: {packets} over {played:.1f} s, peak level {peak}/32767")
     if not during:
         print("no status reports received")
         return 1
     fills = [s[0] for s in during if s[0] > 0]
-    dropped = during[-1][1] - during[0][1]
-    underruns = during[-1][2] - during[0][2]
+    start_status = baseline if baseline is not None else during[0]
+    end_status = during[-1]
+    dropped = (end_status[1] - start_status[1]) & 0xFFFF
+    underruns = (end_status[2] - start_status[2]) & 0xFFFF
     print(f"buffer fill min/max: {min(fills) if fills else 0}/{max(fills) if fills else 0} ms "
           f"(target {60 + delay_ms}), dropped: {dropped}, underruns while playing: {underruns}")
     return 0 if dropped == 0 and underruns == 0 else 1
@@ -171,6 +203,7 @@ def main() -> int:
     p = sub.add_parser("bootlog", help="reset the board and print its serial output")
     p.add_argument("--port", required=True, help="e.g. COM3 or /dev/ttyUSB0")
     p.add_argument("--seconds", type=float, default=10.0)
+    p.add_argument("--board", choices=("a1s", "esp32dev"), default="a1s", help="board target (default: a1s)")
 
     p = sub.add_parser("scan", help="look for the BassSub advertisement")
     p.add_argument("--seconds", type=float, default=8.0)
@@ -188,17 +221,25 @@ def main() -> int:
 
     a = ap.parse_args()
     if a.cmd == "bootlog":
-        return bootlog(a.port, a.seconds)
+        if a.seconds <= 0:
+            ap.error("--seconds must be > 0")
+        return bootlog(a.port, a.seconds, a.board)
     if a.cmd == "scan":
+        if a.seconds <= 0:
+            ap.error("--seconds must be > 0")
         return asyncio.run(scan(a.seconds))
     if not 0 < a.level <= 32767:
         ap.error("--level must be 1..32767")
     if not 0 <= a.delay <= 2000:
         ap.error("--delay must be 0..2000 ms")
     if a.cmd == "tone":
+        if a.seconds <= 0:
+            ap.error("--seconds must be > 0")
         if not 0 < a.freq <= 200:
             ap.error("--freq must be 1..200 Hz (the stream is sampled at 1 kHz)")
         return asyncio.run(play(tone_samples(a.freq, a.level, a.seconds), a.delay))
+    if a.bars <= 0:
+        ap.error("--bars must be > 0")
     return asyncio.run(play(thump_samples(a.level, a.bars), a.delay))
 
 

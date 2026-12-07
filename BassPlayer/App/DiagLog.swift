@@ -17,7 +17,16 @@ final class DiagLog: LogHandler, @unchecked Sendable {
     private let maxLines = 6000
     private var unsaved = 0
     private let fileURL: URL
+    /// Only used on `writeQueue`.
     private let formatter: DateFormatter
+    /// Only used under `lock`.
+    private let statusFormatter: DateFormatter
+    /// Cached device name (never queries `UIDevice.current` off the main thread).
+    private var _deviceName = "Apple Device"
+    private var deviceName: String {
+        lock.lock(); defer { lock.unlock() }
+        return _deviceName
+    }
     /// Bumped on every line; views that show the log can observe it cheaply.
     private(set) var revision = 0
     /// Identifies this process in the live stream so the receiver can mark a relaunch.
@@ -40,6 +49,26 @@ final class DiagLog: LogHandler, @unchecked Sendable {
         fileURL = dir.appendingPathComponent("bassplayer.log")
         formatter = DateFormatter()
         formatter.dateFormat = "HH:mm:ss.SSS"
+        statusFormatter = DateFormatter()
+        statusFormatter.dateFormat = "HH:mm:ss.SSS"
+        #if canImport(UIKit)
+        if Thread.isMainThread {
+            _deviceName = MainActor.assumeIsolated { UIDevice.current.name }
+        } else {
+            let fallback = ProcessInfo.processInfo.hostName
+            _deviceName = fallback.isEmpty ? "Apple Device" : fallback
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                let name = MainActor.assumeIsolated { UIDevice.current.name }
+                self.lock.lock()
+                self._deviceName = name
+                self.lock.unlock()
+            }
+        }
+        #else
+        let host = ProcessInfo.processInfo.hostName
+        _deviceName = host.isEmpty ? "Apple Device" : host
+        #endif
         // Previous launch's lines first, so a crash leaves a trail.
         if let old = try? String(contentsOf: fileURL, encoding: .utf8) {
             lines = old.split(separator: "\n", omittingEmptySubsequences: true).suffix(maxLines / 2).map(String.init)
@@ -60,8 +89,11 @@ final class DiagLog: LogHandler, @unchecked Sendable {
     private let writeQueue = DispatchQueue(label: "diaglog.write", qos: .utility)
 
     private func write(_ line: String) {
-        let stamped = "\(formatter.string(from: Date())) \(line)"
-        writeQueue.async { [self] in store(stamped) }
+        let now = Date()
+        writeQueue.async { [self] in
+            let stamped = "\(formatter.string(from: now)) \(line)"
+            store(stamped)
+        }
     }
 
     private func store(_ stamped: String) {
@@ -82,11 +114,10 @@ final class DiagLog: LogHandler, @unchecked Sendable {
         if let snapshot { save(snapshot) }
     }
 
+    /// Runs directly on the serial `writeQueue` so disk writes never reorder.
     private func save(_ snapshot: [String]) {
         let data = Data((snapshot.joined(separator: "\n") + "\n").utf8)
-        DispatchQueue.global(qos: .utility).async { [fileURL] in
-            try? data.write(to: fileURL, options: .atomic)
-        }
+        try? data.write(to: fileURL, options: .atomic)
     }
 
     /// Everything we have, oldest first.
@@ -110,25 +141,28 @@ final class DiagLog: LogHandler, @unchecked Sendable {
         lock.lock()
         lines.removeAll()
         livePending.removeAll()
+        unsaved = 0
         revision += 1
         lock.unlock()
-        try? Data().write(to: fileURL)
+        writeQueue.async { [fileURL] in
+            try? Data().write(to: fileURL, options: .atomic)
+        }
         write("(log cleared)")
     }
 
     /// Write the current buffer to disk now (before an upload or when backgrounding).
     func flush() {
-        lock.lock(); let snapshot = lines; unsaved = 0; lock.unlock()
-        try? Data((snapshot.joined(separator: "\n") + "\n").utf8).write(to: fileURL, options: .atomic)
+        writeQueue.sync {
+            lock.lock(); let snapshot = lines; unsaved = 0; lock.unlock()
+            save(snapshot)
+        }
     }
 
     private func request(_ url: URL, body: Data, live: Bool) -> URLRequest {
         var req = URLRequest(url: url, timeoutInterval: 20)
         req.httpMethod = "POST"
         req.setValue("text/plain; charset=utf-8", forHTTPHeaderField: "Content-Type")
-        #if canImport(UIKit)
-        req.setValue(UIDevice.current.name, forHTTPHeaderField: "X-Device-Name")
-        #endif
+        req.setValue(deviceName, forHTTPHeaderField: "X-Device-Name")
         req.setValue(launchID, forHTTPHeaderField: "X-Launch")
         if live { req.setValue("append", forHTTPHeaderField: "X-Log-Mode") }
         return req
@@ -162,8 +196,17 @@ final class DiagLog: LogHandler, @unchecked Sendable {
         t.schedule(deadline: .now() + 0.5, repeating: 2.0)
         t.setEventHandler { [weak self] in self?.pumpLive(url) }
         t.resume()
-        lock.lock(); liveTimer = t; lock.unlock()
-        write("app | live log stream → \(url.absoluteString)")
+        lock.lock()
+        let active = (liveURL == url)
+        if active {
+            liveTimer = t
+        } else {
+            t.cancel()
+        }
+        lock.unlock()
+        if active {
+            write("app | live log stream → \(url.absoluteString)")
+        }
     }
 
     private func pumpLive(_ url: URL) {
@@ -179,13 +222,17 @@ final class DiagLog: LogHandler, @unchecked Sendable {
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             self.lock.lock()
             self.liveInFlight = false
+            guard self.liveURL == url else {
+                self.lock.unlock()
+                return
+            }
             if error != nil || !(200..<300).contains(code) {
                 // Put the batch back (in front of anything newer) and try again next tick.
                 self.livePending.insert(contentsOf: batch, at: 0)
                 if self.livePending.count > 2000 { self.livePending.removeFirst(self.livePending.count - 2000) }
                 self._liveStatus = "retrying (\(error?.localizedDescription ?? "HTTP \(code)"))"
             } else {
-                self._liveStatus = "streaming (\(self.formatter.string(from: Date())))"
+                self._liveStatus = "streaming (\(self.statusFormatter.string(from: Date())))"
             }
             self.lock.unlock()
         }

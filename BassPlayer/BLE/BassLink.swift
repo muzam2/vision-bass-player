@@ -56,20 +56,50 @@ final class BassLink: NSObject, ObservableObject {
     var receiverDropped: Int { stats.receiverDropped }
 
     /// Extra delay the receiver adds before playing, to line the bass up with the picture.
-    @Published var extraDelayMs: Int = 0 { didSet { pushConfig() } }
-    @Published var muted = false { didSet { pushConfig() } }
+    @Published var extraDelayMs: Int = 0 {
+        didSet {
+            let clamped = max(0, min(400, extraDelayMs))
+            if extraDelayMs != clamped {
+                extraDelayMs = clamped
+            }
+            UserDefaults.standard.set(clamped, forKey: Self.extraDelayKey)
+            queue.async { [weak self] in
+                guard let self, self.cfgDelayMs != clamped else { return }
+                self.cfgDelayMs = clamped
+                self.pushConfigOnQueue()
+            }
+        }
+    }
+    @Published var muted = false {
+        didSet {
+            let m = muted
+            queue.async { [weak self] in
+                guard let self else { return }
+                self.cfgMuted = m
+                self.pushConfigOnQueue()
+            }
+        }
+    }
     /// Sub level in dB (0 = as mixed). Applied in the app, before the packets go out, so it
-    /// needs no receiver change; above 0 loud passages can clip.
+    /// needs no receiver change; above 0 loud passages are soft-limited.
     @Published var levelDb: Double = 0 {
         didSet {
-            BassLevel.linear = Float(pow(10, levelDb / 20))
-            UserDefaults.standard.set(levelDb, forKey: "bass.levelDb")
+            let clamped = max(-12.0, min(12.0, levelDb.isFinite ? levelDb : 0))
+            if levelDb != clamped {
+                levelDb = clamped
+            }
+            BassLevel.linear = Float(pow(10, clamped / 20))
+            UserDefaults.standard.set(clamped, forKey: Self.levelDbKey)
         }
     }
     static let levelSteps: [Double] = Array(stride(from: -12.0, through: 12.0, by: 2.0))
     static func levelLabel(_ db: Double) -> String {
         db == 0 ? "0 dB (as mixed)" : String(format: "%+.0f dB", db)
     }
+
+    private static let extraDelayKey = "bass.extraDelayMs"
+    private static let levelDbKey = "bass.levelDb"
+    private static let lastPeripheralKey = "bass.lastPeripheralUUID"
 
     private var central: CBCentralManager!
     private var peripheral: CBPeripheral?
@@ -78,9 +108,13 @@ final class BassLink: NSObject, ObservableObject {
     private var statusChar: CBCharacteristic?
     private let queue = DispatchQueue(label: "bass.ble", qos: .userInteractive)
     private var shouldRun = false
-    // Queue-confined mirrors of the published state, so the 50 Hz send path never touches
-    // main-actor properties and SwiftUI is updated at most ~4 times a second.
+    private var triedSavedReconnect = false
+    private var connectTimeout: DispatchWorkItem?
+    // Queue-confined mirrors of the published state, so the 50 Hz send path and config pushes
+    // never touch main-actor properties and SwiftUI is updated at most ~4 times a second.
     private var linkUp = false
+    private var cfgDelayMs = 0
+    private var cfgMuted = false
     private var lastLoggedState: State = .off
     private var sentCount = 0
     private var droppedCount = 0
@@ -93,7 +127,10 @@ final class BassLink: NSObject, ObservableObject {
     // packets wait here instead and leave one per 20 ms, which is also the steady stream the
     // receiver's jitter buffer and drift control are built for.
     private var outbox: [Data] = []
+    private var outboxHead = 0
+    private var outboxCount: Int { outbox.count - outboxHead }
     private var outboxPeak = 0
+    private var pendingRetry = false
     private var pacer: DispatchSourceTimer?
     private var idleTicks = 0
     private static let packetIntervalMs = 20
@@ -103,8 +140,16 @@ final class BassLink: NSObject, ObservableObject {
 
     override init() {
         super.init()
-        levelDb = UserDefaults.standard.double(forKey: "bass.levelDb")
-        BassLevel.linear = Float(pow(10, levelDb / 20))   // observers don't run in init
+        let savedDelay = UserDefaults.standard.integer(forKey: Self.extraDelayKey)
+        let clampedDelay = max(0, min(400, savedDelay))
+        extraDelayMs = clampedDelay
+        cfgDelayMs = clampedDelay
+        cfgMuted = false
+
+        let savedLevel = UserDefaults.standard.double(forKey: Self.levelDbKey)
+        let clampedLevel = max(-12.0, min(12.0, savedLevel.isFinite ? savedLevel : 0))
+        levelDb = clampedLevel
+        BassLevel.linear = Float(pow(10, clampedLevel / 20))   // observers don't run in init
         central = CBCentralManager(delegate: self, queue: queue, options: [CBCentralManagerOptionShowPowerAlertKey: true])
     }
 
@@ -113,7 +158,8 @@ final class BassLink: NSObject, ObservableObject {
     func start() {
         queue.async {
             self.shouldRun = true
-            self.scanIfPossible()
+            self.triedSavedReconnect = false
+            self.connectOrScan()
         }
     }
 
@@ -132,20 +178,51 @@ final class BassLink: NSObject, ObservableObject {
         queue.async { [weak self] in
             guard let self, self.linkUp, self.peripheral != nil, self.audioChar != nil else { return }
             self.outbox.append(packet)
-            if self.outbox.count > Self.outboxLimit {
+            if self.outboxCount > Self.outboxLimit {
                 // The link can't keep up. Drop the oldest audio so the bass stays near real time;
                 // stalling the renderer is not an option.
-                let excess = self.outbox.count - Self.outboxLimit
-                self.outbox.removeFirst(excess)
+                let excess = self.outboxCount - Self.outboxLimit
+                self.dropOldestFromOutbox(excess)
                 self.droppedCount += excess
             }
-            self.outboxPeak = max(self.outboxPeak, self.outbox.count)
+            self.outboxPeak = max(self.outboxPeak, self.outboxCount)
             if self.pacer == nil { self.startPacer() }
             self.scheduleCounterFlush()
         }
     }
 
     // MARK: - Paced sending (all on `queue`)
+
+    private func clearOutbox() {
+        outbox.removeAll(keepingCapacity: true)
+        outboxHead = 0
+    }
+
+    private func dequeueOutbox() -> Data? {
+        guard outboxHead < outbox.count else { return nil }
+        let pkt = outbox[outboxHead]
+        outboxHead += 1
+        if outboxHead == outbox.count {
+            outbox.removeAll(keepingCapacity: true)
+            outboxHead = 0
+        } else if outboxHead >= 32 {
+            outbox.removeFirst(outboxHead)
+            outboxHead = 0
+        }
+        return pkt
+    }
+
+    private func dropOldestFromOutbox(_ count: Int) {
+        guard count > 0 else { return }
+        outboxHead = min(outbox.count, outboxHead + count)
+        if outboxHead == outbox.count {
+            outbox.removeAll(keepingCapacity: true)
+            outboxHead = 0
+        } else if outboxHead >= 32 {
+            outbox.removeFirst(outboxHead)
+            outboxHead = 0
+        }
+    }
 
     private func startPacer() {
         idleTicks = 0
@@ -162,23 +239,31 @@ final class BassLink: NSObject, ObservableObject {
     }
 
     private func pacerTick() {
-        guard linkUp else { outbox.removeAll(); stopPacer(); return }
-        if outbox.isEmpty {
+        guard linkUp else { clearOutbox(); stopPacer(); return }
+        if outboxCount == 0 {
             idleTicks += 1
             if idleTicks >= Self.idleTicksToStop { stopPacer() }
             return
         }
         idleTicks = 0
-        sendQueued(upTo: outbox.count > Self.catchUpDepth ? 2 : 1)
+        sendQueued(upTo: outboxCount > Self.catchUpDepth ? 2 : 1)
     }
 
     private func sendQueued(upTo budget: Int) {
         guard let p = peripheral, let c = audioChar else { return }
         var n = 0
-        while n < budget, !outbox.isEmpty, p.canSendWriteWithoutResponse {
-            p.writeValue(outbox.removeFirst(), for: c, type: .withoutResponse)
-            n += 1
+        var blocked = false
+        while n < budget, outboxCount > 0 {
+            guard p.canSendWriteWithoutResponse else {
+                blocked = true
+                break
+            }
+            if let pkt = dequeueOutbox() {
+                p.writeValue(pkt, for: c, type: .withoutResponse)
+                n += 1
+            }
         }
+        pendingRetry = blocked
         if n > 0 {
             sentCount += n
             scheduleCounterFlush()
@@ -187,26 +272,61 @@ final class BassLink: NSObject, ObservableObject {
 
     // MARK: - Internals
 
+    private func connectOrScan() {
+        guard shouldRun, central.state == .poweredOn, peripheral == nil else { return }
+        if !triedSavedReconnect,
+           let uuidStr = UserDefaults.standard.string(forKey: Self.lastPeripheralKey),
+           let uuid = UUID(uuidString: uuidStr),
+           let known = central.retrievePeripherals(withIdentifiers: [uuid]).first {
+            triedSavedReconnect = true
+            DiagLog.log("reconnecting to saved receiver \(known.name ?? uuidStr)", "bass")
+            peripheral = known
+            known.delegate = self
+            setState(.connecting)
+            central.connect(known, options: nil)
+            scheduleConnectTimeout(for: known, seconds: 5)
+            return
+        }
+        scanIfPossible()
+    }
+
     private func scanIfPossible() {
         guard shouldRun, central.state == .poweredOn, peripheral == nil else { return }
         setState(.scanning)
         central.scanForPeripherals(withServices: [Self.serviceUUID], options: [CBCentralManagerScanOptionAllowDuplicatesKey: false])
     }
 
-    private func pushConfig() {
-        queue.async {
-            guard let p = self.peripheral, let c = self.configChar else { return }
-            var d = Data(count: 3)
-            let delay = UInt16(clamping: max(0, self.extraDelayMs))
-            d.withUnsafeMutableBytes { raw in
-                raw.storeBytes(of: delay.littleEndian, toByteOffset: 0, as: UInt16.self)
-                raw[2] = self.muted ? 1 : 0
-            }
-            p.writeValue(d, for: c, type: .withResponse)
+    private func scheduleConnectTimeout(for target: CBPeripheral, seconds: Int) {
+        connectTimeout?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, self.peripheral === target, !self.linkUp else { return }
+            DiagLog.log("connect/discovery timed out for \(target.name ?? target.identifier.uuidString); falling back to scan", "bass")
+            self.central.cancelPeripheralConnection(target)
+            self.cleanup()
+            if self.shouldRun { self.scanIfPossible() } else { self.setState(.off) }
         }
+        connectTimeout = item
+        queue.asyncAfter(deadline: .now() + .seconds(seconds), execute: item)
+    }
+
+    /// Must be called on `queue`.
+    private func pushConfigOnQueue() {
+        guard let p = peripheral, let c = configChar else { return }
+        var d = Data(count: 3)
+        let delay = UInt16(clamping: max(0, cfgDelayMs))
+        let muteByte: UInt8 = cfgMuted ? 1 : 0
+        d.withUnsafeMutableBytes { raw in
+            raw[0] = UInt8(truncatingIfNeeded: delay)
+            raw[1] = UInt8(truncatingIfNeeded: delay >> 8)
+            raw[2] = muteByte
+        }
+        p.writeValue(d, for: c, type: .withResponse)
     }
 
     private func cleanup() {
+        connectTimeout?.cancel()
+        connectTimeout = nil
+        peripheral?.delegate = nil
         peripheral = nil
         audioChar = nil
         configChar = nil
@@ -222,11 +342,17 @@ final class BassLink: NSObject, ObservableObject {
         linkUp = s == .connected
         if s != .connected {
             sentCount = 0; droppedCount = 0; outboxPeak = 0
-            outbox.removeAll()
+            clearOutbox()
+            pendingRetry = false
             stopPacer()
             scheduleCounterFlush()
         }
-        DispatchQueue.main.async { self.state = s }
+        DispatchQueue.main.async {
+            self.state = s
+            if s != .connected {
+                self.stats.setReceiver(fill: 0, dropped: 0, underruns: 0)
+            }
+        }
     }
 
     /// Publish the packet counters at most every 250 ms instead of once per packet.
@@ -248,7 +374,7 @@ extension BassLink: CBCentralManagerDelegate {
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
         DiagLog.log("Bluetooth state \(central.state.rawValue) (5 = powered on)", "bass")
         if central.state == .poweredOn {
-            scanIfPossible()
+            connectOrScan()
         } else {
             cleanup()
             setState(.off)
@@ -256,27 +382,36 @@ extension BassLink: CBCentralManagerDelegate {
     }
 
     func centralManager(_ central: CBCentralManager, didDiscover peripheral: CBPeripheral, advertisementData: [String: Any], rssi RSSI: NSNumber) {
-        guard self.peripheral == nil else { return }
+        guard shouldRun, self.peripheral == nil else { return }
         DiagLog.log("found receiver \(peripheral.name ?? "?") RSSI \(RSSI)", "bass")
         self.peripheral = peripheral
         peripheral.delegate = self
         central.stopScan()
         setState(.connecting)
         central.connect(peripheral, options: nil)
+        scheduleConnectTimeout(for: peripheral, seconds: 10)
     }
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
+        guard peripheral === self.peripheral else { return }
+        let maxLen = peripheral.maximumWriteValueLength(for: .withoutResponse)
+        DiagLog.log("BLE connected to \(peripheral.name ?? "?"), maxWriteWithoutResponse=\(maxLen) B", "bass")
+        if maxLen < 47 {
+            DiagLog.log("WARNING: BLE max write-without-response is \(maxLen) B (< 47 B packet size); bass audio may drop", "bass")
+        }
         DispatchQueue.main.async { self.peripheralName = peripheral.name }
         peripheral.discoverServices([Self.serviceUUID])
     }
 
     func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
+        guard peripheral === self.peripheral else { return }
         DiagLog.log("connect failed: \(error?.localizedDescription ?? "?")", "bass")
         cleanup()
-        scanIfPossible()
+        if shouldRun { scanIfPossible() } else { setState(.off) }
     }
 
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
+        guard peripheral === self.peripheral else { return }
         DiagLog.log("disconnected: \(error?.localizedDescription ?? "by us")", "bass")
         cleanup()
         if shouldRun { scanIfPossible() } else { setState(.off) }
@@ -285,11 +420,27 @@ extension BassLink: CBCentralManagerDelegate {
 
 extension BassLink: CBPeripheralDelegate {
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
-        guard let service = peripheral.services?.first(where: { $0.uuid == Self.serviceUUID }) else { return }
+        guard peripheral === self.peripheral else { return }
+        if let error {
+            DiagLog.log("service discovery failed: \(error.localizedDescription)", "bass")
+            central.cancelPeripheralConnection(peripheral)
+            return
+        }
+        guard let service = peripheral.services?.first(where: { $0.uuid == Self.serviceUUID }) else {
+            DiagLog.log("BassSub service missing on \(peripheral.name ?? "?") — disconnecting", "bass")
+            central.cancelPeripheralConnection(peripheral)
+            return
+        }
         peripheral.discoverCharacteristics([Self.audioUUID, Self.configUUID, Self.statusUUID], for: service)
     }
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
+        guard peripheral === self.peripheral else { return }
+        if let error {
+            DiagLog.log("characteristic discovery failed: \(error.localizedDescription)", "bass")
+            central.cancelPeripheralConnection(peripheral)
+            return
+        }
         for c in service.characteristics ?? [] {
             switch c.uuid {
             case Self.audioUUID: audioChar = c
@@ -301,19 +452,30 @@ extension BassLink: CBPeripheralDelegate {
             }
         }
         if audioChar != nil {
+            connectTimeout?.cancel()
+            connectTimeout = nil
+            UserDefaults.standard.set(peripheral.identifier.uuidString, forKey: Self.lastPeripheralKey)
             setState(.connected)
-            pushConfig()
+            pushConfigOnQueue()
+        } else {
+            DiagLog.log("BassSub audio characteristic missing on \(peripheral.name ?? "?") — disconnecting", "bass")
+            central.cancelPeripheralConnection(peripheral)
         }
     }
 
     /// CoreBluetooth can take another write. Normally the 20 ms pacer does the sending; this
-    /// only steps in when packets have piled up (a "not ready" tick, or the audio clock running
-    /// ahead of the timer), so the backlog drains instead of ending in dropped audio.
+    /// steps in right after a "not ready" tick (`pendingRetry`) or when packets have piled up,
+    /// so the backlog drains instead of ending in dropped audio.
     func peripheralIsReady(toSendWriteWithoutResponse peripheral: CBPeripheral) {
-        if outbox.count > Self.catchUpDepth { sendQueued(upTo: 1) }
+        guard peripheral === self.peripheral else { return }
+        if pendingRetry || outboxCount > Self.catchUpDepth {
+            pendingRetry = false
+            sendQueued(upTo: 1)
+        }
     }
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
+        guard peripheral === self.peripheral else { return }
         guard characteristic.uuid == Self.statusUUID, let d = characteristic.value, d.count >= 6 else { return }
         let fill = Int(UInt16(littleEndian: d.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 0, as: UInt16.self) }))
         let dropped = Int(UInt16(littleEndian: d.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 2, as: UInt16.self) }))

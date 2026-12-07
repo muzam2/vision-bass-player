@@ -14,34 +14,82 @@ import datetime
 import http.server
 import os
 import re
+import threading
+import urllib.parse
+
+MAX_LOG_BYTES = 20 * 1024 * 1024  # 20 MiB
 
 
 class Handler(http.server.SimpleHTTPRequestHandler):
     last_launch: dict = {}
+    log_lock = threading.Lock()
+
+    def _is_blocked_path(self) -> bool:
+        fs_path = os.path.realpath(self.translate_path(self.path))
+        log_root = os.path.realpath(self.log_dir)
+        try:
+            if os.path.commonpath([fs_path, log_root]) == log_root:
+                return True
+        except ValueError:
+            pass
+        parsed = urllib.parse.urlsplit(self.path).path
+        parts = [p for p in urllib.parse.unquote(parsed).split("/") if p]
+        return bool(parts and parts[0] == "logs")
+
+    def do_GET(self):
+        if self._is_blocked_path():
+            self.send_error(403, "Forbidden")
+            return
+        super().do_GET()
+
+    def do_HEAD(self):
+        if self._is_blocked_path():
+            self.send_error(403, "Forbidden")
+            return
+        super().do_HEAD()
 
     def do_POST(self):
         if self.path.rstrip("/") != "/log":
             self.send_error(404)
             return
-        length = int(self.headers.get("Content-Length", "0"))
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            self.send_error(400, "Invalid Content-Length")
+            return
+        if length < 0:
+            self.send_error(400, "Invalid Content-Length")
+            return
+        if length > MAX_LOG_BYTES:
+            self.send_error(413, "Payload Too Large")
+            return
         body = self.rfile.read(length)
         device = re.sub(r"[^A-Za-z0-9._-]+", "_", self.headers.get("X-Device-Name", "device"))[:40]
-        stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-        os.makedirs(self.log_dir, exist_ok=True)
-        if self.headers.get("X-Log-Mode") == "append":
-            path = os.path.join(self.log_dir, f"live-{device}.log")
-            launch = self.headers.get("X-Launch", "?")
-            with open(path, "ab") as f:
-                if Handler.last_launch.get(device) != launch:
-                    Handler.last_launch[device] = launch
-                    f.write(f"\n===== stream from launch {launch} at {stamp} =====\n".encode())
-                f.write(body)
-            reply = f"appended {len(body)} bytes".encode()
-        else:
-            path = os.path.join(self.log_dir, f"{device}-{stamp}.log")
-            with open(path, "wb") as f:
-                f.write(body)
-            reply = f"saved {len(body)} bytes as {os.path.basename(path)}".encode()
+        if not device or not device.strip("."):
+            device = "device"
+        now = datetime.datetime.now()
+        stamp = now.strftime("%Y%m%d-%H%M%S")
+        with Handler.log_lock:
+            os.makedirs(self.log_dir, exist_ok=True)
+            if self.headers.get("X-Log-Mode") == "append":
+                path = os.path.join(self.log_dir, f"live-{device}.log")
+                launch = self.headers.get("X-Launch", "?")
+                with open(path, "ab") as f:
+                    if Handler.last_launch.get(device) != launch:
+                        Handler.last_launch[device] = launch
+                        f.write(f"\n===== stream from launch {launch} at {stamp} =====\n".encode())
+                    f.write(body)
+                reply = f"appended {len(body)} bytes".encode()
+            else:
+                base_stamp = now.strftime("%Y%m%d-%H%M%S-%f")
+                path = os.path.join(self.log_dir, f"{device}-{base_stamp}.log")
+                suffix = 1
+                while os.path.exists(path):
+                    path = os.path.join(self.log_dir, f"{device}-{base_stamp}-{suffix}.log")
+                    suffix += 1
+                with open(path, "wb") as f:
+                    f.write(body)
+                reply = f"saved {len(body)} bytes as {os.path.basename(path)}".encode()
         self.send_response(200)
         self.send_header("Content-Type", "text/plain")
         self.send_header("Content-Length", str(len(reply)))

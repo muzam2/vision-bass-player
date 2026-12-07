@@ -18,7 +18,11 @@ struct BassPlayerApp: App {
     init() {
         if let previous = CrashCapture.install() {
             DiagLog.log("previous run crashed:", "crash")
-            for line in previous.split(separator: "\n").prefix(45) { DiagLog.log(String(line), "crash") }
+            let lines = previous.split(separator: "\n")
+            for line in lines.prefix(150) { DiagLog.log(String(line), "crash") }
+            if lines.count > 150 {
+                DiagLog.log("... (\(lines.count - 150) more lines omitted)", "crash")
+            }
         }
         // UI tests start from a clean slate (no saved servers, shares, recents or positions).
         if ProcessInfo.processInfo.environment["BASSPLAYER_UITEST"] == "1", let id = Bundle.main.bundleIdentifier {
@@ -54,9 +58,7 @@ struct BassPlayerApp: App {
 
         // Movie playback category; the audio pods / AirPods carry the full mix,
         // the sub gets the low-frequency stream over BLE from BassLink.
-        let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playback, mode: .moviePlayback, options: [])
-        try? session.setActive(true)
+        AudioSessionObserver.shared.start()
     }
 
     var body: some Scene {
@@ -121,11 +123,62 @@ private struct AppEnvironment: ViewModifier {
     func body(content: Content) -> some View {
         content
             .environmentObject(library)
+            .environmentObject(library.playback)
             .environmentObject(jellyfin)
             .environmentObject(plex)
             .environmentObject(youtube)
             .environmentObject(nas)
             .environmentObject(library.nuvio)
             .environmentObject(bassLink)
+    }
+}
+
+/// Keeps the shared playback `AVAudioSession` active across system interruptions and route changes.
+private final class AudioSessionObserver {
+    static let shared = AudioSessionObserver()
+    private var tokens: [NSObjectProtocol] = []
+
+    func start() {
+        activate()
+        guard tokens.isEmpty else { return }
+        let nc = NotificationCenter.default
+        tokens.append(nc.addObserver(forName: AVAudioSession.interruptionNotification, object: AVAudioSession.sharedInstance(), queue: .main) { [weak self] note in
+            guard let rawType = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                  let type = AVAudioSession.InterruptionType(rawValue: rawType) else { return }
+            switch type {
+            case .began:
+                DiagLog.log("audio session interruption began", "app")
+            case .ended:
+                let rawOpts = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+                let opts = AVAudioSession.InterruptionOptions(rawValue: rawOpts)
+                DiagLog.log("audio session interruption ended (shouldResume=\(opts.contains(.shouldResume)))", "app")
+                if opts.contains(.shouldResume) {
+                    self?.activate()
+                }
+            @unknown default:
+                break
+            }
+        })
+        tokens.append(nc.addObserver(forName: AVAudioSession.routeChangeNotification, object: AVAudioSession.sharedInstance(), queue: .main) { [weak self] note in
+            guard let rawReason = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
+                  let reason = AVAudioSession.RouteChangeReason(rawValue: rawReason) else { return }
+            DiagLog.log("audio route changed (reason=\(reason.rawValue))", "app")
+            switch reason {
+            case .newDeviceAvailable, .oldDeviceUnavailable, .categoryChange, .override, .wakeFromSleep, .routeConfigurationChange:
+                self?.activate()
+            default:
+                break
+            }
+        })
+    }
+
+    private func activate() {
+        let session = AVAudioSession.sharedInstance()
+        do {
+            try session.setCategory(.playback, mode: .moviePlayback, options: [])
+            try session.setActive(true)
+        } catch {
+            DiagLog.log("audio session activation failed: \(error.localizedDescription)", "app")
+        }
     }
 }
