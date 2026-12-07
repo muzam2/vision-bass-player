@@ -10,7 +10,16 @@ final class JellyfinClient: ObservableObject, MediaServerClient {
 
     @Published var serverURL: String { didSet { defaults.set(serverURL, forKey: "jf.server") } }
     @Published var username: String { didSet { defaults.set(username, forKey: "jf.username") } }
-    @Published private var storedToken: String { didSet { defaults.set(storedToken, forKey: "jf.token") } }
+    @Published private var storedToken: String {
+        didSet {
+            if storedToken.isEmpty {
+                Keychain.delete("jf.token")
+            } else {
+                Keychain.set(storedToken, for: "jf.token")
+            }
+            defaults.removeObject(forKey: "jf.token")
+        }
+    }
     @Published private var storedUserId: String { didSet { defaults.set(storedUserId, forKey: "jf.userId") } }
     private let deviceId: String
 
@@ -28,7 +37,16 @@ final class JellyfinClient: ObservableObject, MediaServerClient {
     init() {
         serverURL = defaults.string(forKey: "jf.server") ?? ""
         username = defaults.string(forKey: "jf.username") ?? ""
-        storedToken = defaults.string(forKey: "jf.token") ?? ""
+        if let saved = Keychain.get("jf.token"), !saved.isEmpty {
+            storedToken = saved
+            defaults.removeObject(forKey: "jf.token")
+        } else if let legacy = defaults.string(forKey: "jf.token"), !legacy.isEmpty {
+            storedToken = legacy
+            Keychain.set(legacy, for: "jf.token")
+            defaults.removeObject(forKey: "jf.token")
+        } else {
+            storedToken = ""
+        }
         storedUserId = defaults.string(forKey: "jf.userId") ?? ""
         if let id = defaults.string(forKey: "jf.deviceId") {
             deviceId = id
@@ -52,10 +70,20 @@ final class JellyfinClient: ObservableObject, MediaServerClient {
 
     private var baseURL: URL? {
         var s = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        if s.isEmpty { return nil }
-        if !s.hasPrefix("http") { s = "http://" + s }
+        guard !s.isEmpty else { return nil }
+        let lower = s.lowercased()
+        if !lower.hasPrefix("http://") && !lower.hasPrefix("https://") { s = "http://" + s }
         while s.hasSuffix("/") { s.removeLast() }
-        return URL(string: s)
+        guard let url = URL(string: s),
+              let host = url.host, !host.isEmpty,
+              URLComponents(url: url, resolvingAgainstBaseURL: false)?.url != nil else { return nil }
+        return url
+    }
+
+    private func makeURL(base: URL, path: String, query: [URLQueryItem] = []) -> URL? {
+        guard var comps = URLComponents(url: base.appendingPathComponent(path), resolvingAgainstBaseURL: false) else { return nil }
+        if !query.isEmpty { comps.queryItems = query }
+        return comps.url
     }
 
     private var authorizationHeader: String {
@@ -65,10 +93,8 @@ final class JellyfinClient: ObservableObject, MediaServerClient {
     }
 
     private func request(_ path: String, query: [URLQueryItem] = [], method: String = "GET", body: Encodable? = nil) throws -> URLRequest {
-        guard let base = baseURL else { throw JellyfinError.noServer }
-        var comps = URLComponents(url: base.appendingPathComponent(path), resolvingAgainstBaseURL: false)!
-        if !query.isEmpty { comps.queryItems = query }
-        var req = URLRequest(url: comps.url!)
+        guard let base = baseURL, let url = makeURL(base: base, path: path, query: query) else { throw JellyfinError.noServer }
+        var req = URLRequest(url: url)
         req.httpMethod = method
         req.setValue(authorizationHeader, forHTTPHeaderField: "Authorization")
         req.setValue("application/json", forHTTPHeaderField: "Accept")
@@ -108,10 +134,15 @@ final class JellyfinClient: ObservableObject, MediaServerClient {
     }
 
     func signOut() {
+        loadGeneration += 1
+        shelfGeneration += 1
         storedToken = ""
         storedUserId = ""
         items = []
         shelves = []
+        episodesByShow = [:]
+        isBusy = false
+        isLoadingShelves = false
     }
 
     // MARK: - Library
@@ -174,19 +205,22 @@ final class JellyfinClient: ObservableObject, MediaServerClient {
             publish()
         } catch is CancellationError {
         } catch {
+            guard generation == loadGeneration else { return }
             errorMessage = "Jellyfin: could not load library: \(error.localizedDescription)"
         }
     }
 
     private func showItem(from item: JellyfinItem) -> MediaItem? {
-        guard let base = baseURL, let token = accessToken else { return nil }
-        var poster = URLComponents(url: base.appendingPathComponent("Items/\(item.Id)/Images/Primary"), resolvingAgainstBaseURL: false)!
-        poster.queryItems = [.init(name: "maxHeight", value: "450"), .init(name: "quality", value: "90"), .init(name: "api_key", value: token)]
+        guard let base = baseURL, accessToken != nil else { return nil }
+        let posterURL = makeURL(base: base, path: "Items/\(item.Id)/Images/Primary", query: [
+            .init(name: "maxHeight", value: "450"),
+            .init(name: "quality", value: "90"),
+        ])
         let count = (item.RecursiveItemCount ?? item.ChildCount).map { "\($0) episode\($0 == 1 ? "" : "s")" }
         var mi = MediaItem(
             id: "jellyfin:show:\(item.Id)", source: .jellyfin, title: item.Name,
             subtitle: [item.ProductionYear.map(String.init), count].compactMap { $0 }.joined(separator: " · "),
-            overview: item.Overview, runtimeMinutes: nil, posterURL: poster.url,
+            overview: item.Overview, runtimeMinutes: nil, posterURL: posterURL,
             directURL: nil, avPlayerURL: nil, container: nil, videoCodec: nil, audioCodec: nil,
             audioChannels: nil, videoRange: nil, isEpisode: false, width: nil, height: nil, stereo: nil)
         mi.showKey = item.Id
@@ -197,9 +231,10 @@ final class JellyfinClient: ObservableObject, MediaServerClient {
     /// The item's backdrop (or, for an episode without one, nothing: its still is the art).
     private func backdropURL(for item: JellyfinItem, base: URL) -> URL? {
         guard !(item.BackdropImageTags ?? []).isEmpty else { return nil }
-        var c = URLComponents(url: base.appendingPathComponent("Items/\(item.Id)/Images/Backdrop/0"), resolvingAgainstBaseURL: false)!
-        c.queryItems = [.init(name: "maxWidth", value: "960"), .init(name: "quality", value: "85")]
-        return c.url
+        return makeURL(base: base, path: "Items/\(item.Id)/Images/Backdrop/0", query: [
+            .init(name: "maxWidth", value: "960"),
+            .init(name: "quality", value: "85"),
+        ])
     }
 
     /// Every episode of a series in season/episode order (cached; `refresh` refetches).
@@ -230,30 +265,31 @@ final class JellyfinClient: ObservableObject, MediaServerClient {
         let audio = streams.first { $0.Type == "Audio" && ($0.IsDefault ?? false) } ?? streams.first { $0.Type == "Audio" }
         let container = (mediaSource?.Container ?? item.Container)?.lowercased()
 
-        var poster = URLComponents(url: base.appendingPathComponent("Items/\(item.Id)/Images/Primary"), resolvingAgainstBaseURL: false)!
-        poster.queryItems = [.init(name: "maxHeight", value: "450"), .init(name: "quality", value: "90")]
-        var still = URLComponents(url: base.appendingPathComponent("Items/\(item.Id)/Images/Primary"), resolvingAgainstBaseURL: false)!
-        still.queryItems = [.init(name: "maxWidth", value: "960"), .init(name: "quality", value: "85")]
         // Episodes: the series poster in poster rows, the episode's own image as 16:9 art.
-        if item.Type == "Episode", let series = item.SeriesId {
-            poster = URLComponents(url: base.appendingPathComponent("Items/\(series)/Images/Primary"), resolvingAgainstBaseURL: false)!
-            poster.queryItems = [.init(name: "maxHeight", value: "450"), .init(name: "quality", value: "90")]
-        }
+        let posterId = (item.Type == "Episode" ? item.SeriesId : nil) ?? item.Id
+        let posterURL = makeURL(base: base, path: "Items/\(posterId)/Images/Primary", query: [
+            .init(name: "maxHeight", value: "450"),
+            .init(name: "quality", value: "90"),
+        ])
+        let stillURL = makeURL(base: base, path: "Items/\(item.Id)/Images/Primary", query: [
+            .init(name: "maxWidth", value: "960"),
+            .init(name: "quality", value: "85"),
+        ])
 
         // Direct play of the original file.
-        var direct = URLComponents(url: base.appendingPathComponent("Videos/\(item.Id)/stream"), resolvingAgainstBaseURL: false)!
-        direct.queryItems = [
+        let directURL = makeURL(base: base, path: "Videos/\(item.Id)/stream", query: [
             .init(name: "static", value: "true"),
             .init(name: "mediaSourceId", value: mediaSource?.Id ?? item.Id),
             .init(name: "api_key", value: token),
-        ]
+        ])
 
         // AVPlayer path: MP4/MOV play directly, everything else is remuxed/transcoded server-side.
         let avFriendly = ["mp4", "m4v", "mov"].contains(container ?? "")
-        var av = direct
-        if !avFriendly {
-            av = URLComponents(url: base.appendingPathComponent("Videos/\(item.Id)/stream.mp4"), resolvingAgainstBaseURL: false)!
-            av.queryItems = [
+        let avURL: URL?
+        if avFriendly {
+            avURL = directURL
+        } else {
+            avURL = makeURL(base: base, path: "Videos/\(item.Id)/stream.mp4", query: [
                 .init(name: "static", value: "false"),
                 .init(name: "mediaSourceId", value: mediaSource?.Id ?? item.Id),
                 .init(name: "api_key", value: token),
@@ -264,7 +300,7 @@ final class JellyfinClient: ObservableObject, MediaServerClient {
                 .init(name: "MaxAudioChannels", value: "6"),
                 .init(name: "AllowVideoStreamCopy", value: "true"),
                 .init(name: "AllowAudioStreamCopy", value: "true"),
-            ]
+            ])
         }
 
         var subtitle: String?
@@ -281,9 +317,11 @@ final class JellyfinClient: ObservableObject, MediaServerClient {
         for (i, st) in streams.enumerated() where st.Type == "Subtitle" && (st.IsExternal ?? false) {
             let idx = st.Index ?? i
             let ext = (st.Codec ?? "srt").lowercased() == "ass" ? "ass" : "srt"
-            var c = URLComponents(url: base.appendingPathComponent("Videos/\(item.Id)/\(mediaSource?.Id ?? item.Id)/Subtitles/\(idx)/Stream.\(ext)"), resolvingAgainstBaseURL: false)!
-            c.queryItems = [.init(name: "api_key", value: token)]
-            if let u = c.url { subs.append(u) }
+            if let u = makeURL(base: base, path: "Videos/\(item.Id)/\(mediaSource?.Id ?? item.Id)/Subtitles/\(idx)/Stream.\(ext)", query: [
+                .init(name: "api_key", value: token),
+            ]) {
+                subs.append(u)
+            }
         }
         let name = item.Name
         let path = item.Path ?? mediaSource?.Path
@@ -294,9 +332,9 @@ final class JellyfinClient: ObservableObject, MediaServerClient {
             subtitle: subtitle,
             overview: item.Overview,
             runtimeMinutes: item.RunTimeTicks.map { Int($0 / 10_000_000 / 60) },
-            posterURL: poster.url,
-            directURL: direct.url,
-            avPlayerURL: av.url,
+            posterURL: posterURL,
+            directURL: directURL,
+            avPlayerURL: avURL,
             container: container,
             videoCodec: video?.Codec,
             audioCodec: audio?.Codec,
@@ -316,7 +354,7 @@ final class JellyfinClient: ObservableObject, MediaServerClient {
             mi.season = item.ParentIndexNumber
             mi.episodeNumber = item.IndexNumber
             mi.showTitle = item.SeriesName
-            mi.artURL = still.url
+            mi.artURL = stillURL
         } else {
             mi.artURL = backdropURL(for: item, base: base)
         }
@@ -327,8 +365,8 @@ final class JellyfinClient: ObservableObject, MediaServerClient {
     // MARK: - Playback reporting (Continue Watching on the server)
 
     func reportPlayback(itemId: String, positionSeconds: Double, state: PlaybackReportState) async {
-        guard isSignedIn else { return }
-        let ticks = Int64(positionSeconds * 10_000_000)
+        guard isSignedIn, !demoMode, positionSeconds.isFinite else { return }
+        let ticks = Int64(max(0, positionSeconds) * 10_000_000)
         let path: String
         switch state {
         case .started: path = "Sessions/Playing"

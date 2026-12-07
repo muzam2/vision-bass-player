@@ -110,7 +110,6 @@ final class LibraryStore: ObservableObject {
         youtube.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &cancellables)
         nas.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &cancellables)
         nuvio.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &cancellables)
-        playback.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &cancellables)
     }
 
     // MARK: - Per-source state
@@ -175,7 +174,7 @@ final class LibraryStore: ObservableObject {
             if !plex.isSignedIn { return "Not signed in" }
             return plex.hasServer ? "\(plex.items.count) titles · \(plex.serverName)" : "Signed in · no server chosen"
         case .youtube:
-            return "No account needed"
+            return youtube.account.isSignedIn ? "Signed in" : "No account needed"
         case .nas:
             return nas.shares.isEmpty ? "No shares added" : "\(nas.shares.count) share\(nas.shares.count == 1 ? "" : "s")"
         case .nuvio:
@@ -206,12 +205,14 @@ final class LibraryStore: ObservableObject {
 
     /// Reload a server's Home rows; `ifOlderThan` skips the reload when they are fresh enough.
     func refreshShelves(_ source: MediaSource, ifOlderThan age: TimeInterval = 0) async {
-        if age > 0, let t = shelvesLoadedAt[source], Date().timeIntervalSince(t) < age { return }
-        shelvesLoadedAt[source] = Date()
+        if age > 0, !shelves(for: source).isEmpty, let t = shelvesLoadedAt[source], Date().timeIntervalSince(t) < age { return }
         switch source {
         case .jellyfin: await jellyfin.loadShelves()
         case .plex: await plex.loadShelves()
         default: break
+        }
+        if !shelves(for: source).isEmpty {
+            shelvesLoadedAt[source] = Date()
         }
     }
 
@@ -263,10 +264,18 @@ final class LibraryStore: ObservableObject {
 
     /// Fraction watched (0...1) from the locally saved position, or nil when unknown/unstarted.
     func progress(for item: MediaItem) -> Double? {
-        guard let minutes = item.runtimeMinutes, minutes > 0 else { return nil }
         let pos = defaults.double(forKey: "pos.\(item.id)")
         guard pos > 0 else { return nil }
-        return min(1, pos / (Double(minutes) * 60))
+        let savedDuration = defaults.double(forKey: "dur.\(item.id)")
+        let totalSeconds: Double
+        if savedDuration > 0 {
+            totalSeconds = savedDuration
+        } else if let minutes = item.runtimeMinutes, minutes > 0 {
+            totalSeconds = Double(minutes) * 60
+        } else {
+            return nil
+        }
+        return min(1, pos / totalSeconds)
     }
 
     /// Recently played items that were left part-way through.
@@ -274,7 +283,8 @@ final class LibraryStore: ObservableObject {
         recents.filter { (progress(for: $0) ?? 0) > 0.02 }
     }
 
-    /// Fetch anything the item needs just before playback (YouTube stream URLs expire).
+    /// Fetch anything the item needs just before playback (YouTube stream URLs expire,
+    /// SMB ports change per launch, WebDAV credentials live in Keychain, Nuvio links expire).
     func resolve(_ item: MediaItem) async throws -> MediaItem {
         switch item.source {
         case .youtube:
@@ -283,7 +293,9 @@ final class LibraryStore: ObservableObject {
             // Home failed silently until this re-resolved every time.
             return try await youtube.resolve(item)
         case .nuvio:
-            return await nuvio.resolve(item)
+            return try await nuvio.resolve(item)
+        case .nas:
+            return nas.resolve(item)
         default:
             return item
         }
@@ -295,9 +307,30 @@ final class LibraryStore: ObservableObject {
 
     // MARK: - Recents & progress
 
+    private static func stripCredentials(from url: URL?) -> URL? {
+        guard let url, var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return url }
+        if comps.user != nil || comps.password != nil {
+            comps.user = nil
+            comps.password = nil
+            return comps.url ?? url
+        }
+        return url
+    }
+
     func noteStarted(_ item: MediaItem) {
-        recents.removeAll { $0.id == item.id }
-        recents.insert(item, at: 0)
+        var sanitized = item
+        let hadHeaders = sanitized.httpHeaders != nil
+        sanitized.httpHeaders = nil
+        sanitized.directURL = Self.stripCredentials(from: sanitized.directURL)
+        sanitized.avPlayerURL = Self.stripCredentials(from: sanitized.avPlayerURL)
+        if sanitized.nuvioStream?.addonID != nil {
+            sanitized.nuvioStream?.addonBase = ""
+        }
+        if hadHeaders {
+            sanitized.nuvioStream?.resolvedAt = nil
+        }
+        recents.removeAll { $0.id == sanitized.id }
+        recents.insert(sanitized, at: 0)
         if recents.count > 20 { recents.removeLast(recents.count - 20) }
         if let data = try? JSONEncoder().encode(recents) { defaults.set(data, forKey: "lib.recents") }
     }
@@ -310,16 +343,23 @@ final class LibraryStore: ObservableObject {
     }
 
     func savePosition(_ seconds: Double, duration: Double, for item: MediaItem) {
+        guard seconds.isFinite else { return }
+        let validDuration = duration.isFinite && duration > 0 ? duration : 0
         // Near the end counts as finished: clear so the next play starts fresh.
-        if duration > 0, seconds > duration * 0.95 || seconds < 15 {
+        if validDuration > 0, seconds > validDuration * 0.95 || seconds < 15 {
             defaults.removeObject(forKey: "pos.\(item.id)")
+            defaults.removeObject(forKey: "dur.\(item.id)")
         } else {
-            defaults.set(seconds, forKey: "pos.\(item.id)")
+            defaults.set(max(0, seconds), forKey: "pos.\(item.id)")
+            if validDuration > 0 {
+                defaults.set(validDuration, forKey: "dur.\(item.id)")
+            }
         }
     }
 
     /// Tell the server where we are (Jellyfin Continue Watching, Plex On Deck).
     func report(_ item: MediaItem, position: Double, duration: Double, state: PlaybackReportState) async {
+        guard !DemoData.isEnabled else { return }
         switch item.source {
         case .jellyfin:
             await jellyfin.reportPlayback(itemId: String(item.id.dropFirst("jellyfin:".count)), positionSeconds: position, state: state)

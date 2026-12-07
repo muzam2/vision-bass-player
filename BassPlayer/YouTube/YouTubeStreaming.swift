@@ -9,6 +9,7 @@ actor VisitorID {
 
     private var value: String?
     private var fetchedAt: Date?
+    private var inFlight: Task<String?, Never>?
     private static let valueKey = "yt.visitorData"
     private static let dateKey = "yt.visitorDataDate"
 
@@ -19,7 +20,14 @@ actor VisitorID {
 
     func get(refresh: Bool = false) async -> String? {
         if !refresh, let value, let fetchedAt, Date().timeIntervalSince(fetchedAt) < 7 * 86_400 { return value }
-        guard let fresh = await Self.fetch() else { return value }
+        if let task = inFlight {
+            return await task.value ?? value
+        }
+        let task = Task { await Self.fetch() }
+        inFlight = task
+        let fresh = await task.value
+        inFlight = nil
+        guard let fresh else { return value }
         value = fresh
         fetchedAt = Date()
         UserDefaults.standard.set(fresh, forKey: Self.valueKey)
@@ -60,11 +68,12 @@ enum HLSVariantPicker {
         guard let (data, resp) = try? await URLSession.shared.data(for: req),
               (resp as? HTTPURLResponse)?.statusCode == 200,
               let text = String(data: data, encoding: .utf8),
-              let picked = pick(master: text, maxHeight: maxHeight, preferHDR: preferHDR) else { return nil }
+              let picked = pick(master: text, maxHeight: maxHeight, preferHDR: preferHDR, baseURL: master) else { return nil }
 
         let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("youtube-hls", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        pruneCache(in: dir)
         let safeId = videoId.filter { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }
         let file = dir.appendingPathComponent("\(safeId).m3u8")
         do {
@@ -75,45 +84,70 @@ enum HLSVariantPicker {
         return Picked(url: file, label: picked.label)
     }
 
+    private static func pruneCache(in dir: URL) {
+        let cutoff = Date().addingTimeInterval(-86_400)
+        guard let urls = try? FileManager.default.contentsOfDirectory(
+            at: dir, includingPropertiesForKeys: [.contentModificationDateKey], options: .skipsHiddenFiles
+        ) else { return }
+        for u in urls where u.pathExtension.lowercased() == "m3u8" {
+            if let mtime = (try? u.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate,
+               mtime < cutoff {
+                try? FileManager.default.removeItem(at: u)
+            }
+        }
+    }
+
+    private static func resolveMediaURI(_ line: String, relativeTo baseURL: URL?) -> String {
+        guard let baseURL, let uri = attribute("URI", in: line), !uri.isEmpty,
+              let resolved = URL(string: uri, relativeTo: baseURL)?.absoluteString,
+              resolved != uri else { return line }
+        return line.replacingOccurrences(of: "URI=\"\(uri)\"", with: "URI=\"\(resolved)\"")
+    }
+
     /// Pure part, kept separate so it is easy to reason about: returns the new master text.
     /// Pixel rate (w × h × fps) above which a *software-decoded* variant (VP9/AV1: VideoToolbox
     /// refuses them on the headset) is passed over when a cheaper one exists. 2160p60 VP9
     /// (497 Mpx/s) drops ~2 frames/s on the M2; 1440p60 (221) and 2160p30 (249) are fine.
     static let softwareDecodePixelRateBudget = 260_000_000.0
 
-    static func pick(master: String, maxHeight: Int, preferHDR: Bool) -> (playlist: String, label: String)? {
+    static func pick(master: String, maxHeight: Int, preferHDR: Bool, baseURL: URL? = nil) -> (playlist: String, label: String)? {
         let lines = master.components(separatedBy: .newlines)
         struct Candidate {
-            let height: Int; let fps: Double; let hdr: Bool; let avc: Bool; let bandwidth: Int; let inf: String; let uri: String; let audio: String?; let codecs: String
+            let shortSide: Int; let height: Int; let fps: Double; let hdr: Bool; let hwDecoded: Bool; let bandwidth: Int; let inf: String; let uri: String; let audio: String?; let codecs: String
             let width: Int
             /// True when this variant would be software-decoded faster than the headset can render it.
-            var overBudget: Bool { !avc && Double(width * height) * max(fps, 30) > HLSVariantPicker.softwareDecodePixelRateBudget }
+            var overBudget: Bool { !hwDecoded && Double(width * height) * max(fps, 30) > HLSVariantPicker.softwareDecodePixelRateBudget }
         }
         var best: Candidate?
         for (i, line) in lines.enumerated() where line.hasPrefix("#EXT-X-STREAM-INF:") && i + 1 < lines.count {
             let attrs = String(line.dropFirst("#EXT-X-STREAM-INF:".count))
             let codecs = attribute("CODECS", in: attrs) ?? ""
+            let lowerCodecs = codecs.lowercased()
             let range = attribute("VIDEO-RANGE", in: attrs) ?? "SDR"
             let hdr = range == "PQ" || range == "HLG"
-            guard range == "SDR" || (hdr && preferHDR), !codecs.contains("av01") else { continue }
+            guard range == "SDR" || (hdr && preferHDR), !lowerCodecs.contains("av01") else { continue }
             let size = (attribute("RESOLUTION", in: attrs) ?? "0x0").split(separator: "x").compactMap { Int($0) }
+            let width = size.count == 2 ? size[0] : 0
             let height = size.count == 2 ? size[1] : 0
-            guard height > 0, height <= maxHeight else { continue }
+            let shortSide = min(width, height)
+            guard shortSide > 0, shortSide <= maxHeight else { continue }
             let uri = lines[i + 1].trimmingCharacters(in: .whitespaces)
             guard !uri.isEmpty, !uri.hasPrefix("#") else { continue }
+            let hwDecoded = lowerCodecs.hasPrefix("avc1") || lowerCodecs.hasPrefix("hvc1") || lowerCodecs.hasPrefix("hev1")
             let c = Candidate(
+                shortSide: shortSide,
                 height: height,
                 fps: Double(attribute("FRAME-RATE", in: attrs) ?? "") ?? 0,
                 hdr: hdr,
-                avc: codecs.hasPrefix("avc1"),          // at equal size H.264 wins: guaranteed hardware decode
+                hwDecoded: hwDecoded,          // at equal size H.264/HEVC win: guaranteed hardware decode
                 bandwidth: Int(attribute("BANDWIDTH", in: attrs) ?? "") ?? 0,
                 inf: line, uri: uri, audio: attribute("AUDIO", in: attrs), codecs: codecs,
-                width: size.count == 2 ? size[0] : 0)
+                width: width)
             if let b = best {
-                // Within the decode budget first; then size, frame rate, HDR (only offered when
-                // preferred), H.264, bandwidth.
-                let better = (c.overBudget ? 0 : 1, c.height, c.fps, c.hdr ? 1 : 0, c.avc ? 1 : 0, c.bandwidth)
-                    > (b.overBudget ? 0 : 1, b.height, b.fps, b.hdr ? 1 : 0, b.avc ? 1 : 0, b.bandwidth)
+                // Within the decode budget first; then size (short side), frame rate, HDR (only
+                // offered when preferred), hardware-decoded codec, bandwidth.
+                let better = (c.overBudget ? 0 : 1, c.shortSide, c.fps, c.hdr ? 1 : 0, c.hwDecoded ? 1 : 0, c.bandwidth)
+                    > (b.overBudget ? 0 : 1, b.shortSide, b.fps, b.hdr ? 1 : 0, b.hwDecoded ? 1 : 0, b.bandwidth)
                 if better { best = c }
             } else {
                 best = c
@@ -136,7 +170,8 @@ enum HLSVariantPicker {
                 ?? renditions.first
             if let chosen {
                 func strip(_ r: String, default isDefault: Bool) -> String {
-                    var s = r.replacingOccurrences(of: ",DEFAULT=YES", with: "").replacingOccurrences(of: ",DEFAULT=NO", with: "")
+                    var s = resolveMediaURI(r, relativeTo: baseURL)
+                        .replacingOccurrences(of: ",DEFAULT=YES", with: "").replacingOccurrences(of: ",DEFAULT=NO", with: "")
                         .replacingOccurrences(of: ",AUTOSELECT=YES", with: "").replacingOccurrences(of: ",AUTOSELECT=NO", with: "")
                     s += isDefault ? ",DEFAULT=YES,AUTOSELECT=YES" : ",DEFAULT=NO,AUTOSELECT=NO"
                     return s
@@ -147,11 +182,16 @@ enum HLSVariantPicker {
             }
         }
         out.append(best.inf)
-        out.append(best.uri)
+        let resolvedURI = baseURL.flatMap { URL(string: best.uri, relativeTo: $0)?.absoluteString } ?? best.uri
+        out.append(resolvedURI)
 
-        let codec = best.codecs.hasPrefix("avc1") ? "H.264" : best.codecs.hasPrefix("vp09") ? "VP9" : (best.codecs.split(separator: ".").first.map(String.init) ?? "?")
+        let bestLower = best.codecs.lowercased()
+        let codec = bestLower.hasPrefix("avc1") ? "H.264"
+            : (bestLower.hasPrefix("hvc1") || bestLower.hasPrefix("hev1")) ? "HEVC"
+            : bestLower.hasPrefix("vp09") ? "VP9"
+            : (best.codecs.split(separator: ".").first.map(String.init) ?? "?")
         let fps = best.fps > 31 ? "\(Int(best.fps.rounded()))" : ""
-        let label = "\(best.height)p\(fps) \(codec)\(best.hdr ? " HDR" : "")"
+        let label = "\(best.shortSide)p\(fps) \(codec)\(best.hdr ? " HDR" : "")"
         DiagLog.log("variant \(label) (\(best.width)x\(best.height), \(best.bandwidth / 1000) kb/s\(best.overBudget ? ", over software-decode budget" : "")); cap \(maxHeight)p, HDR \(preferHDR)", "youtube")
         return (out.joined(separator: "\n") + "\n", label)
     }

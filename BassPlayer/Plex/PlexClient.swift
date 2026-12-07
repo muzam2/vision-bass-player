@@ -12,11 +12,21 @@ final class PlexClient: ObservableObject, MediaServerClient {
     private let defaults = UserDefaults.standard
     private let clientId: String
 
-    @Published private var token: String { didSet { defaults.set(token, forKey: "plex.token") } }
+    @Published private var token: String {
+        didSet {
+            if token.isEmpty { Keychain.delete("plex.token") } else { Keychain.set(token, for: "plex.token") }
+            defaults.removeObject(forKey: "plex.token")
+        }
+    }
     @Published var serverURL: String { didSet { defaults.set(serverURL, forKey: "plex.server") } }
     @Published var serverName: String { didSet { defaults.set(serverName, forKey: "plex.serverName") } }
     /// Per-server token (differs from the account token for servers shared with you).
-    @Published private var serverToken: String { didSet { defaults.set(serverToken, forKey: "plex.serverToken") } }
+    @Published private var serverToken: String {
+        didSet {
+            if serverToken.isEmpty { Keychain.delete("plex.serverToken") } else { Keychain.set(serverToken, for: "plex.serverToken") }
+            defaults.removeObject(forKey: "plex.serverToken")
+        }
+    }
 
     @Published private(set) var items: [MediaItem] = []
     @Published private(set) var servers: [PlexServer] = []
@@ -30,6 +40,8 @@ final class PlexClient: ObservableObject, MediaServerClient {
     @Published private(set) var shelves: [Shelf] = []
     @Published private(set) var isLoadingShelves = false
     private var shelfGeneration = 0
+    /// Bumped by each `connect(to:)` so overlapping server selections don't race.
+    private var connectGeneration = 0
     /// Movie and TV sections of the connected server (cached by the library load).
     private var sections: [PlexDirectory] = []
 
@@ -39,11 +51,24 @@ final class PlexClient: ObservableObject, MediaServerClient {
     private var pinId: Int?
     private var pinTask: Task<Void, Never>?
 
+    private static func loadSecret(key: String, defaults: UserDefaults) -> String {
+        if let saved = Keychain.get(key), !saved.isEmpty {
+            defaults.removeObject(forKey: key)
+            return saved
+        }
+        if let legacy = defaults.string(forKey: key), !legacy.isEmpty {
+            Keychain.set(legacy, for: key)
+            defaults.removeObject(forKey: key)
+            return legacy
+        }
+        return ""
+    }
+
     init() {
-        token = defaults.string(forKey: "plex.token") ?? ""
+        token = Self.loadSecret(key: "plex.token", defaults: defaults)
         serverURL = defaults.string(forKey: "plex.server") ?? ""
         serverName = defaults.string(forKey: "plex.serverName") ?? ""
-        serverToken = defaults.string(forKey: "plex.serverToken") ?? ""
+        serverToken = Self.loadSecret(key: "plex.serverToken", defaults: defaults)
         if let id = defaults.string(forKey: "plex.clientId") {
             clientId = id
         } else {
@@ -88,7 +113,8 @@ final class PlexClient: ObservableObject, MediaServerClient {
         var req = URLRequest(url: url)
         req.httpMethod = method
         for (k, v) in plexHeaders { req.setValue(v, forHTTPHeaderField: k) }
-        let isPlexTV = url.host?.hasSuffix("plex.tv") ?? false
+        let host = url.host?.lowercased() ?? ""
+        let isPlexTV = host == "plex.tv" || host.hasSuffix(".plex.tv")
         let t = isPlexTV ? token : effectiveServerToken
         if !t.isEmpty { req.setValue(t, forHTTPHeaderField: "X-Plex-Token") }
         return req
@@ -125,7 +151,12 @@ final class PlexClient: ObservableObject, MediaServerClient {
                     try Task.checkCancellation()
                     try await Task.sleep(for: .seconds(5))
                     let url = URL(string: "https://plex.tv/api/v2/pins/\(created.id)")!
-                    let pin = try await send(request(url), as: PlexPin.self)
+                    let pin: PlexPin
+                    do {
+                        pin = try await send(request(url), as: PlexPin.self)
+                    } catch is URLError {
+                        continue
+                    }
                     if let t = pin.authToken, !t.isEmpty {
                         token = t
                         isAwaitingPin = false
@@ -139,6 +170,7 @@ final class PlexClient: ObservableObject, MediaServerClient {
             } catch {
                 errorMessage = "Plex sign-in failed: \(error.localizedDescription)"
             }
+            pinCode = nil
             isAwaitingPin = false
         }
     }
@@ -151,6 +183,9 @@ final class PlexClient: ObservableObject, MediaServerClient {
 
     func signOut() {
         pinTask?.cancel()
+        loadGeneration += 1
+        shelfGeneration += 1
+        connectGeneration += 1
         token = ""
         serverURL = ""
         serverName = ""
@@ -159,6 +194,11 @@ final class PlexClient: ObservableObject, MediaServerClient {
         items = []
         shelves = []
         sections = []
+        episodesByShow = [:]
+        isBusy = false
+        isLoadingShelves = false
+        isAwaitingPin = false
+        pinCode = nil
     }
 
     // MARK: - Servers
@@ -209,8 +249,8 @@ final class PlexClient: ObservableObject, MediaServerClient {
     /// Probe every connection of the server at once and use the first, in preference order,
     /// that answers /identity. Fixes "no route to host" from an unreachable advertised address.
     func connect(to server: PlexServer) async {
-        serverName = server.name
-        serverToken = server.accessToken ?? ""
+        connectGeneration += 1
+        let generation = connectGeneration
         let candidates = server.connections.isEmpty ? [server.uri] : server.connections
         let reachable = await withTaskGroup(of: (Int, Bool).self) { group in
             for (i, uri) in candidates.enumerated() {
@@ -220,14 +260,23 @@ final class PlexClient: ObservableObject, MediaServerClient {
             for await (i, up) in group where up { ok.insert(i) }
             return ok
         }
+        guard generation == connectGeneration else { return }
         guard let index = candidates.indices.first(where: reachable.contains) else {
             let hosts = candidates.compactMap { URL(string: $0)?.host }.joined(separator: ", ")
             errorMessage = "Plex: \(server.name) didn't answer on any of its addresses (\(hosts))."
             return
         }
-        if serverURL != candidates[index] { sections = []; shelves = [] }
-        serverURL = candidates[index]
+        let chosenURL = candidates[index]
+        if serverURL != chosenURL || serverName != server.name {
+            sections = []
+            shelves = []
+            episodesByShow = [:]
+        }
+        serverName = server.name
+        serverToken = server.accessToken ?? ""
+        serverURL = chosenURL
         await loadLibrary(rediscoverOnNetworkError: false)
+        guard generation == connectGeneration else { return }
         await loadShelves()
     }
 
@@ -235,8 +284,9 @@ final class PlexClient: ObservableObject, MediaServerClient {
         guard let url = URL(string: uri)?.appendingPathComponent("identity") else { return false }
         var req = URLRequest(url: url, timeoutInterval: 3)
         req.httpMethod = "GET"
-        guard let (_, resp) = try? await URLSession.shared.data(for: req) else { return false }
-        return (resp as? HTTPURLResponse).map { (200..<500).contains($0.statusCode) } ?? false
+        guard let (_, resp) = try? await URLSession.shared.data(for: req),
+              let http = resp as? HTTPURLResponse else { return false }
+        return http.statusCode == 200 || http.value(forHTTPHeaderField: "X-Plex-Protocol") != nil
     }
 
     // MARK: - Library
@@ -290,6 +340,7 @@ final class PlexClient: ObservableObject, MediaServerClient {
             publish()
         } catch is CancellationError {
         } catch {
+            guard generation == loadGeneration else { return }
             // A saved address can go stale (server moved, Docker IP, VPN off): re-probe once.
             if rediscoverOnNetworkError, error is URLError {
                 isBusy = false
@@ -404,8 +455,8 @@ final class PlexClient: ObservableObject, MediaServerClient {
             avPlayerURL: direct,     // Plex transcoding for AVPlayer is not wired; use the FFmpeg backend.
             container: part.container ?? media.container,
             videoCodec: media.videoCodec,
-            audioCodec: media.audioCodec,
-            audioChannels: media.audioChannels,
+            audioCodec: audioStream?.codec ?? media.audioCodec,
+            audioChannels: audioStream?.channels ?? media.audioChannels,
             videoRange: range,
             isEpisode: m.type == "episode",
             width: media.width,
@@ -431,14 +482,16 @@ final class PlexClient: ObservableObject, MediaServerClient {
     // MARK: - Playback reporting (On Deck / resume on the server)
 
     func reportPlayback(ratingKey: String, positionSeconds: Double, durationSeconds: Double, state: PlaybackReportState) async {
-        guard isSignedIn, let base = URL(string: serverURL) else { return }
-        var comps = URLComponents(url: base.appendingPathComponent(":/timeline"), resolvingAgainstBaseURL: false)!
+        guard isSignedIn, !demoMode, positionSeconds.isFinite, let base = URL(string: serverURL),
+              var comps = URLComponents(url: base.appendingPathComponent(":/timeline"), resolvingAgainstBaseURL: false) else { return }
+        let posMs = Int(max(0, positionSeconds) * 1000)
+        let durMs = durationSeconds.isFinite ? Int(max(0, durationSeconds) * 1000) : 0
         comps.queryItems = [
             .init(name: "ratingKey", value: ratingKey),
             .init(name: "key", value: "/library/metadata/\(ratingKey)"),
             .init(name: "state", value: state == .stopped ? "stopped" : "playing"),
-            .init(name: "time", value: "\(Int(positionSeconds * 1000))"),
-            .init(name: "duration", value: "\(Int(durationSeconds * 1000))"),
+            .init(name: "time", value: "\(posMs)"),
+            .init(name: "duration", value: "\(durMs)"),
         ]
         guard let url = comps.url else { return }
         _ = try? await URLSession.shared.data(for: request(url))
@@ -452,14 +505,28 @@ extension PlexClient {
     static let shelfKinds: [Shelf.Kind] = [.continueWatching, .recentlyAddedMovies, .recentlyAddedShows,
                                            .recentlyReleasedMovies, .recentlyReleasedEpisodes, .recentlyWatched]
 
+    private static var todayDayInt: Int {
+        let c = Calendar.current.dateComponents([.year, .month, .day], from: Date())
+        return (c.year ?? 9999) * 10_000 + (c.month ?? 12) * 100 + (c.day ?? 31)
+    }
+
     /// Fill every Home row at once. A row whose request fails is left out (and logged) rather
     /// than failing the page; the previous rows stay on screen until the new set is complete.
     func loadShelves() async {
-        guard isSignedIn, !demoMode, URL(string: serverURL) != nil else { return }
+        guard isSignedIn, !demoMode, let base = URL(string: serverURL) else { return }
         shelfGeneration += 1
         let generation = shelfGeneration
         isLoadingShelves = true
         defer { if generation == shelfGeneration { isLoadingShelves = false } }
+        if sections.isEmpty {
+            do {
+                let all = try await send(request(base.appendingPathComponent("library/sections")), as: PlexContainer<PlexDirectory>.self)
+                guard generation == shelfGeneration else { return }
+                sections = (all.MediaContainer.Directory ?? []).filter { $0.type == "movie" || $0.type == "show" }
+            } catch {
+                DiagLog.log("Plex sections failed: \(error.localizedDescription)", "plex")
+            }
+        }
         var found: [Shelf.Kind: [MediaItem]] = [:]
         await withTaskGroup(of: (Shelf.Kind, [MediaItem]?).self) { group in
             for kind in Self.shelfKinds {
@@ -489,6 +556,7 @@ extension PlexClient {
         }
         let movies = sections.filter { $0.type == "movie" }.map(\.key)
         let shows = sections.filter { $0.type == "show" }.map(\.key)
+        let today = Self.todayDayInt
         let metas: [PlexMetadata]
         switch kind {
         case .continueWatching:
@@ -502,9 +570,15 @@ extension PlexClient {
             metas = try await merged(base: base, sections: shows, type: 2, sort: "episode.addedAt:desc",
                                      fallbackSort: "addedAt:desc", limit: limit, key: nil)
         case .recentlyReleasedMovies:
-            metas = try await merged(base: base, sections: movies, type: 1, sort: "originallyAvailableAt:desc", limit: limit) { $0.releaseDay }
+            metas = try await merged(base: base, sections: movies, type: 1, sort: "originallyAvailableAt:desc", limit: limit) {
+                guard let day = $0.releaseDay, day <= today else { return nil }
+                return day
+            }
         case .recentlyReleasedEpisodes:
-            metas = try await merged(base: base, sections: shows, type: 4, sort: "originallyAvailableAt:desc", limit: limit) { $0.releaseDay }
+            metas = try await merged(base: base, sections: shows, type: 4, sort: "originallyAvailableAt:desc", limit: limit) {
+                guard let day = $0.releaseDay, day <= today else { return nil }
+                return day
+            }
         case .recentlyWatched:
             let m = try await merged(base: base, sections: movies, type: 1, sort: "lastViewedAt:desc", limit: limit) { $0.lastViewedAt }
             let e = try await merged(base: base, sections: shows, type: 4, sort: "lastViewedAt:desc", limit: limit) { $0.lastViewedAt }
@@ -516,12 +590,16 @@ extension PlexClient {
     /// Continue Watching = in-progress items + next episodes (Plex's merged "On Deck"). Newer
     /// servers expose it as a hub; `/library/onDeck` is the long-standing equivalent.
     private func continueWatching(base: URL, limit: Int) async throws -> [PlexMetadata] {
+        var anySucceeded = false
         var lastError: Error?
         for (path, sizeParam) in [("hubs/continueWatching", "count"), ("library/onDeck", "X-Plex-Container-Size")] {
-            var comps = URLComponents(url: base.appendingPathComponent(path), resolvingAgainstBaseURL: false)!
+            guard var comps = URLComponents(url: base.appendingPathComponent(path), resolvingAgainstBaseURL: false) else { continue }
             comps.queryItems = [.init(name: sizeParam, value: String(limit)), .init(name: "includeGuids", value: "0")]
+            guard let url = comps.url else { continue }
             do {
-                let page = try await send(request(comps.url!), as: PlexHubContainer.self)
+                let page = try await send(request(url), as: PlexHubContainer.self)
+                anySucceeded = true
+                lastError = nil
                 let metas = (page.MediaContainer.Metadata ?? []) + (page.MediaContainer.Hub ?? []).flatMap { $0.Metadata ?? [] }
                 let playable = metas.filter { $0.Media?.first?.Part?.first != nil }
                 if !playable.isEmpty { return Array(playable.prefix(limit)) }
@@ -529,7 +607,7 @@ extension PlexClient {
                 lastError = error
             }
         }
-        if let lastError { throw lastError }
+        if !anySucceeded, let lastError { throw lastError }
         return []
     }
 

@@ -21,11 +21,28 @@ final class YouTubeAccount: ObservableObject {
         Task { await refresh() }
     }
 
+    private static func isYouTubeDomain(_ domain: String) -> Bool {
+        let d = domain.lowercased()
+        return d == "youtube.com" || d == ".youtube.com" || d == "www.youtube.com" || d == ".www.youtube.com"
+    }
+
+    private static func isGoogleDomain(_ domain: String) -> Bool {
+        let d = domain.lowercased()
+        return d == "google.com" || d == ".google.com" || d.hasSuffix(".google.com")
+    }
+
+    private static func isUnexpired(_ cookie: HTTPCookie, now: Date) -> Bool {
+        cookie.expiresDate == nil || cookie.expiresDate! > now
+    }
+
     /// Re-read the cookie store (after sign-in / sign-out).
     func refresh() async {
         #if canImport(WebKit)
+        let now = Date()
         let all = await WKWebsiteDataStore.default().httpCookieStore.allCookies()
-        cookies = all.filter { $0.domain.hasSuffix("youtube.com") || $0.domain.hasSuffix(".google.com") }
+        cookies = all.filter {
+            Self.isUnexpired($0, now: now) && (Self.isYouTubeDomain($0.domain) || Self.isGoogleDomain($0.domain))
+        }
         let signed = sapisid != nil
         if signed != isSignedIn { DiagLog.log(signed ? "account signed in" : "account signed out", "youtube") }
         isSignedIn = signed
@@ -38,7 +55,7 @@ final class YouTubeAccount: ObservableObject {
     func signOut() async {
         #if canImport(WebKit)
         let store = WKWebsiteDataStore.default().httpCookieStore
-        for c in await store.allCookies() where c.domain.hasSuffix("youtube.com") || c.domain.hasSuffix(".google.com") || c.domain.hasSuffix("accounts.google.com") {
+        for c in await store.allCookies() where Self.isYouTubeDomain(c.domain) || Self.isGoogleDomain(c.domain) {
             await store.deleteCookie(c)
         }
         #endif
@@ -46,18 +63,21 @@ final class YouTubeAccount: ObservableObject {
     }
 
     private var sapisid: String? {
-        let yt = cookies.filter { $0.domain.hasSuffix("youtube.com") }
+        let now = Date()
+        let yt = cookies.filter { Self.isUnexpired($0, now: now) && Self.isYouTubeDomain($0.domain) }
         return yt.first { $0.name == "SAPISID" }?.value ?? yt.first { $0.name == "__Secure-3PAPISID" }?.value
     }
 
     /// Headers that make an InnerTube request act as the signed-in user (nil when signed out).
     func authHeaders() -> [String: String]? {
-        guard let sapisid else { return nil }
-        let ts = Int(Date().timeIntervalSince1970)
+        let now = Date()
+        let yt = cookies.filter { Self.isUnexpired($0, now: now) && Self.isYouTubeDomain($0.domain) }
+        guard let sapisid = yt.first(where: { $0.name == "SAPISID" })?.value
+            ?? yt.first(where: { $0.name == "__Secure-3PAPISID" })?.value else { return nil }
+        let ts = Int(now.timeIntervalSince1970)
         let digest = Insecure.SHA1.hash(data: Data("\(ts) \(sapisid) \(Self.origin)".utf8))
         let hash = digest.map { String(format: "%02x", $0) }.joined()
-        let cookieHeader = cookies.filter { $0.domain.hasSuffix("youtube.com") }
-            .map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+        let cookieHeader = yt.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
         return [
             "Authorization": "SAPISIDHASH \(ts)_\(hash)",
             "X-Origin": Self.origin,
@@ -126,10 +146,16 @@ private struct SignInWebView: UIViewRepresentable {
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             let host = webView.url?.host ?? ""
             parent.status = host
-            guard !done, host.hasSuffix("youtube.com") else { return }
+            let lower = host.lowercased()
+            guard !done, lower == "youtube.com" || lower.hasSuffix(".youtube.com") else { return }
             webView.configuration.websiteDataStore.httpCookieStore.getAllCookies { [weak self] cookies in
                 guard let self, !self.done else { return }
-                let signed = cookies.contains { ($0.name == "SAPISID" || $0.name == "__Secure-3PAPISID") && $0.domain.hasSuffix("youtube.com") }
+                let now = Date()
+                let signed = cookies.contains {
+                    ($0.name == "SAPISID" || $0.name == "__Secure-3PAPISID")
+                        && ($0.expiresDate == nil || $0.expiresDate! > now)
+                        && ["youtube.com", ".youtube.com", "www.youtube.com", ".www.youtube.com"].contains($0.domain.lowercased())
+                }
                 if signed {
                     self.done = true
                     self.parent.onSignedIn()

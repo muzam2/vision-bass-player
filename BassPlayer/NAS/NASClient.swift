@@ -98,9 +98,14 @@ final class NASClient: ObservableObject {
     /// can open them; WebDAV with basic auth still needs FFmpeg.
     func mediaItem(share: NASShare, entry: NASEntry) -> MediaItem {
         let url: URL?
+        var headers: [String: String]? = nil
         switch share.kind {
-        case .smb: url = SMBBridge.shared.url(shareID: share.id, path: entry.path)
-        case .webdav: url = WebDAVLister(share: share, password: password(for: share)).fileURL(path: entry.path)
+        case .smb:
+            url = SMBBridge.shared.url(shareID: share.id, path: entry.path)
+        case .webdav:
+            let lister = WebDAVLister(share: share, password: password(for: share))
+            url = lister.fileURL(path: entry.path)
+            if let auth = lister.authHeader() { headers = ["Authorization": auth] }
         }
         let title = (entry.name as NSString).deletingPathExtension
         var mi = MediaItem(
@@ -113,9 +118,42 @@ final class NASClient: ObservableObject {
             stereo: StereoFormat.detect(name: entry.name, path: entry.path, width: nil, height: nil, codecTag: nil),
             needsResolve: false, youtubeId: nil, userAgent: nil
         )
+        mi.httpHeaders = headers
         mi.projection = ScreenProjection.detect(name: entry.name, path: entry.path)
         if mi.projection != nil, mi.stereo == nil { mi.stereo = ScreenProjection.detectStereoForVR(name: entry.name, path: entry.path) }
         return mi
+    }
+
+    /// Regenerate a live loopback URL (SMB) or credential-free URL + Authorization header (WebDAV)
+    /// so items played from Recents / Continue Watching keep working after a relaunch.
+    func resolve(_ item: MediaItem) -> MediaItem {
+        guard item.id.hasPrefix("nas:") else { return item }
+        let rest = item.id.dropFirst("nas:".count)
+        guard let colon = rest.firstIndex(of: ":"),
+              let shareID = UUID(uuidString: String(rest[..<colon])),
+              let share = shares.first(where: { $0.id == shareID }) else { return item }
+        let path = String(rest[rest.index(after: colon)...])
+        var out = item
+        switch share.kind {
+        case .smb:
+            let url = SMBBridge.shared.url(shareID: share.id, path: path)
+            out.directURL = url
+            out.avPlayerURL = url
+            out.httpHeaders = nil
+        case .webdav:
+            let lister = WebDAVLister(share: share, password: password(for: share))
+            out.directURL = lister.fileURL(path: path)
+            out.avPlayerURL = nil
+            if let auth = lister.authHeader() {
+                var headers = out.httpHeaders ?? [:]
+                headers["Authorization"] = auth
+                out.httpHeaders = headers
+            } else {
+                out.httpHeaders?.removeValue(forKey: "Authorization")
+                if out.httpHeaders?.isEmpty == true { out.httpHeaders = nil }
+            }
+        }
+        return out
     }
 
     // MARK: - URLs
@@ -134,12 +172,14 @@ struct WebDAVLister {
 
     private var baseURL: URL? {
         var s = share.address.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !s.hasPrefix("http") { s = "http://" + s }
+        guard !s.isEmpty else { return nil }
+        let lower = s.lowercased()
+        if !lower.hasPrefix("http://") && !lower.hasPrefix("https://") { s = "http://" + s }
         while s.hasSuffix("/") { s.removeLast() }
         return URL(string: s)
     }
 
-    private func authHeader() -> String? {
+    func authHeader() -> String? {
         guard !share.username.isEmpty else { return nil }
         let raw = Data("\(share.username):\(password)".utf8).base64EncodedString()
         return "Basic \(raw)"
@@ -147,12 +187,16 @@ struct WebDAVLister {
 
     func fileURL(path: String) -> URL? {
         guard let base = baseURL else { return nil }
-        var comps = URLComponents(url: base.appendingPathComponent(path), resolvingAgainstBaseURL: false)
-        if !share.username.isEmpty {
-            comps?.user = share.username
-            comps?.password = password
+        return path.isEmpty ? base : base.appendingPathComponent(path)
+    }
+
+    enum WebDAVError: LocalizedError {
+        case http(Int)
+        var errorDescription: String? {
+            switch self {
+            case .http(let code): return code > 0 ? "Server returned HTTP \(code)." : "Unexpected response from server."
+            }
         }
-        return comps?.url
     }
 
     func list(path: String) async throws -> [NASEntry] {
@@ -175,7 +219,13 @@ struct WebDAVLister {
         var get = URLRequest(url: dirURL.appendingPathComponent(""))
         if let a = authHeader() { get.setValue(a, forHTTPHeaderField: "Authorization") }
         let (html, resp2) = try await URLSession.shared.data(for: get)
-        guard (200..<300).contains((resp2 as? HTTPURLResponse)?.statusCode ?? 0) else { throw URLError(.userAuthenticationRequired) }
+        let status2 = (resp2 as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(status2) else {
+            if status == 401 || status == 403 || status2 == 401 || status2 == 403 {
+                throw URLError(.userAuthenticationRequired)
+            }
+            throw WebDAVError.http(status2 > 0 ? status2 : status)
+        }
         return parseIndexHTML(html, dirPath: path)
     }
 
@@ -185,23 +235,36 @@ struct WebDAVLister {
         xml.delegate = parser
         xml.parse()
 
-        func normalise(_ p: String) -> String {
+        func normalisePath(_ p: String) -> String {
             var t = p
-            if let u = URL(string: t), u.scheme != nil { t = u.path }      // absolute href → path only
-            t = t.removingPercentEncoding ?? t
             while t.hasSuffix("/") { t.removeLast() }
             if !t.hasPrefix("/") { t = "/" + t }
             return t
         }
-        let basePath = normalise(baseURL?.path ?? "/")
-        let dirAbs = normalise(dirPath.isEmpty ? basePath : basePath + "/" + dirPath)
+        func normaliseHref(_ p: String) -> String {
+            if let u = URL(string: p), u.scheme != nil {
+                return normalisePath(u.path)                              // URL.path is already percent-decoded
+            }
+            return normalisePath(p.removingPercentEncoding ?? p)
+        }
+        let basePath = normalisePath(baseURL?.path ?? "/")
+        let joinedDir: String
+        if dirPath.isEmpty {
+            joinedDir = basePath
+        } else if basePath == "/" {
+            joinedDir = "/" + dirPath
+        } else {
+            joinedDir = basePath + "/" + dirPath
+        }
+        let dirAbs = normalisePath(joinedDir)
+        let prefix = dirAbs == "/" ? "/" : dirAbs + "/"
 
         var out: [NASEntry] = []
         var seen = Set<String>()
         for r in parser.responses {
-            let abs = normalise(r.href)
-            guard abs != dirAbs, abs.hasPrefix(dirAbs + "/") else { continue }   // skip self and anything outside
-            let name = String(abs.dropFirst(dirAbs.count + 1))
+            let abs = normaliseHref(r.href)
+            guard abs != dirAbs, abs.hasPrefix(prefix) else { continue }         // skip self and anything outside
+            let name = String(abs.dropFirst(prefix.count))
             guard !name.isEmpty, !name.contains("/") else { continue }           // depth 1 only
             let path = join(dirPath, name)
             guard !seen.contains(path) else { continue }
@@ -221,7 +284,9 @@ struct WebDAVLister {
         for m in regex.matches(in: html, range: NSRange(html.startIndex..., in: html)) {
             guard let r = Range(m.range(at: 1), in: html) else { continue }
             var href = String(html[r])
-            guard !href.hasPrefix("/"), !href.hasPrefix(".."), !href.hasPrefix("http") else { continue }
+            let lower = href.lowercased()
+            guard !href.hasPrefix("/"), !href.hasPrefix(".."),
+                  !lower.hasPrefix("http://"), !lower.hasPrefix("https://") else { continue }
             let isDir = href.hasSuffix("/")
             if isDir { href.removeLast() }
             guard let name = href.removingPercentEncoding, !name.isEmpty else { continue }

@@ -55,13 +55,15 @@ struct NuvioAddon: Identifiable, Codable, Equatable {
     }
 
     func supports(_ resource: String, type: String, id: String) -> Bool {
-        guard let r = resources.first(where: { $0.name == resource }) else { return false }
-        let types = r.types ?? self.types
-        if !types.isEmpty, !types.contains(type) { return false }
-        if let prefixes = r.idPrefixes ?? idPrefixes, !prefixes.isEmpty {
-            return prefixes.contains { id.hasPrefix($0) }
+        resources.contains { r in
+            guard r.name == resource else { return false }
+            let types = r.types ?? self.types
+            if !types.isEmpty, !types.contains(type) { return false }
+            if let prefixes = r.idPrefixes ?? idPrefixes, !prefixes.isEmpty {
+                return prefixes.contains { id.hasPrefix($0) }
+            }
+            return true
         }
-        return true
     }
 }
 
@@ -98,6 +100,7 @@ struct NuvioVideo: Identifiable, Hashable {
 
 struct NuvioStream: Identifiable, Hashable {
     let id = UUID()
+    var addonID: String = ""
     var addonName: String
     var addonBase: String
     var name: String?
@@ -172,6 +175,8 @@ final class NuvioClient: ObservableObject {
     let debrid = DebridSettings()
 
     private let defaults = UserDefaults.standard
+    private static let addonsKey = "nuvio.addons"
+    private var cancellables = Set<AnyCancellable>()
     private let session: URLSession = {
         let c = URLSessionConfiguration.default
         c.timeoutIntervalForRequest = 15
@@ -179,13 +184,28 @@ final class NuvioClient: ObservableObject {
         return URLSession(configuration: c)
     }()
     private var rowsLoadedAt: Date?
+    private var rowsGeneration = 0
 
     init() {
-        if let data = defaults.data(forKey: "nuvio.addons"),
-           let saved = try? JSONDecoder().decode([NuvioAddon].self, from: data) {
-            addons = saved
+        var hadSaved = false
+        if let raw = Keychain.get(Self.addonsKey) {
+            hadSaved = true
+            if let data = raw.data(using: .utf8),
+               let saved = try? JSONDecoder().decode([NuvioAddon].self, from: data) {
+                addons = saved
+            }
+        } else if let data = defaults.data(forKey: Self.addonsKey) {
+            hadSaved = true
+            if let saved = try? JSONDecoder().decode([NuvioAddon].self, from: data) {
+                addons = saved
+            }
+            if let raw = String(data: data, encoding: .utf8) {
+                Keychain.set(raw, for: Self.addonsKey)
+            }
+            defaults.removeObject(forKey: Self.addonsKey)
         }
-        if addons.isEmpty, defaults.object(forKey: "nuvio.addons") == nil {
+        debrid.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &cancellables)
+        if addons.isEmpty, !hadSaved {
             Task { try? await self.install(Self.cinemeta.absoluteString) }
         }
     }
@@ -255,16 +275,21 @@ final class NuvioClient: ObservableObject {
     }
 
     private func save() {
-        if let data = try? JSONEncoder().encode(addons) { defaults.set(data, forKey: "nuvio.addons") }
+        if let data = try? JSONEncoder().encode(addons),
+           let raw = String(data: data, encoding: .utf8) {
+            Keychain.set(raw, for: Self.addonsKey)
+            defaults.removeObject(forKey: Self.addonsKey)
+        }
     }
 
     // MARK: - Home rows
 
     func loadRows(ifOlderThan age: TimeInterval = 0) async {
         if age > 0, let t = rowsLoadedAt, Date().timeIntervalSince(t) < age, !rows.isEmpty { return }
-        rowsLoadedAt = Date()
+        rowsGeneration += 1
+        let generation = rowsGeneration
         isLoadingRows = true
-        defer { isLoadingRows = false }
+        defer { if generation == rowsGeneration { isLoadingRows = false } }
         let wanted: [(NuvioAddon, NuvioAddon.Catalog)] = addons.flatMap { a in
             a.resources.contains { $0.name == "catalog" } ? a.catalogs.filter { !$0.requiresExtra }.map { (a, $0) } : []
         }.prefix(16).map { $0 }
@@ -280,7 +305,9 @@ final class NuvioClient: ObservableObject {
             }
             for await (i, row) in group { if let row { result[i] = row } }
         }
+        guard generation == rowsGeneration else { return }
         rows = result.keys.sorted().compactMap { result[$0] }
+        rowsLoadedAt = rows.isEmpty ? nil : Date()
         errorMessage = rows.isEmpty && !addons.isEmpty ? "No catalogue answered. Check the addons." : nil
     }
 
@@ -289,7 +316,10 @@ final class NuvioClient: ObservableObject {
         if let extra { path += "/\(extra)" }
         guard let url = URL(string: path + ".json") else { return [] }
         let json = try await fetchJSON(url)
-        return ((json["metas"] as? [[String: Any]]) ?? []).compactMap { Self.parseMeta($0, fallbackType: catalog.type) }
+        var seen = Set<String>()
+        return ((json["metas"] as? [[String: Any]]) ?? [])
+            .compactMap { Self.parseMeta($0, fallbackType: catalog.type) }
+            .filter { seen.insert($0.id).inserted }
     }
 
     // MARK: - Search
@@ -363,6 +393,36 @@ final class NuvioClient: ObservableObject {
 
     // MARK: - Playing
 
+    private static func userAgent(in headers: [String: String]) -> String? {
+        headers.first { $0.key.caseInsensitiveCompare("User-Agent") == .orderedSame }?.value
+    }
+
+    nonisolated static func parseRuntimeMinutes(_ raw: String?) -> Int? {
+        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !raw.isEmpty else { return nil }
+        if let plain = Int(raw), plain > 0 { return plain }
+        var total = 0
+        var matched = false
+        if let reH = try? NSRegularExpression(pattern: #"(\d+)\s*h"#),
+           let m = reH.firstMatch(in: raw, range: NSRange(raw.startIndex..., in: raw)),
+           let r = Range(m.range(at: 1), in: raw), let h = Int(raw[r]) {
+            total += h * 60
+            matched = true
+        }
+        if let reM = try? NSRegularExpression(pattern: #"(\d+)\s*m(?:in)?"#),
+           let m = reM.firstMatch(in: raw, range: NSRange(raw.startIndex..., in: raw)),
+           let r = Range(m.range(at: 1), in: raw), let mins = Int(raw[r]) {
+            total += mins
+            matched = true
+        }
+        if matched, total > 0 { return total }
+        if let reN = try? NSRegularExpression(pattern: #"(\d+)"#),
+           let m = reN.firstMatch(in: raw, range: NSRange(raw.startIndex..., in: raw)),
+           let r = Range(m.range(at: 1), in: raw), let n = Int(raw[r]), n > 0 {
+            return n
+        }
+        return nil
+    }
+
     /// The player item for a stream. Its id is the title (and episode), not the link, so resume
     /// and Continue Watching follow the film whichever stream plays it.
     func item(for meta: NuvioMeta, video: NuvioVideo?, stream: NuvioStream) -> MediaItem {
@@ -377,12 +437,14 @@ final class NuvioClient: ObservableObject {
         let name = stream.filename ?? stream.url?.lastPathComponent ?? title
         var item = MediaItem(
             id: "nuvio:\(meta.type):\(videoId)", source: .nuvio, title: title, subtitle: subtitle,
-            overview: video?.overview ?? meta.description, runtimeMinutes: nil, posterURL: meta.poster,
+            overview: video?.overview ?? meta.description,
+            runtimeMinutes: Self.parseRuntimeMinutes(meta.runtime),
+            posterURL: meta.poster,
             directURL: stream.url, avPlayerURL: stream.url,
             container: ext.isEmpty ? nil : ext, videoCodec: nil, audioCodec: nil, audioChannels: nil, videoRange: nil,
             isEpisode: video?.season != nil, width: nil, height: nil,
             stereo: StereoFormat.detect(name: name, path: stream.url?.path ?? "", width: nil, height: nil, codecTag: nil),
-            needsResolve: false, youtubeId: nil, userAgent: stream.headers["User-Agent"]
+            needsResolve: false, youtubeId: nil, userAgent: Self.userAgent(in: stream.headers)
         )
         item.subtitleURLs = stream.subtitles
         item.artURL = video?.thumbnail ?? meta.background
@@ -390,28 +452,43 @@ final class NuvioClient: ObservableObject {
         item.season = video?.season
         item.episodeNumber = video?.episode
         item.httpHeaders = stream.headers.isEmpty ? nil : stream.headers
-        item.nuvioStream = NuvioStreamRef(type: meta.type, videoId: videoId, addonBase: stream.addonBase,
-                                          bingeGroup: stream.bingeGroup, filename: stream.filename,
-                                          infoHash: stream.infoHash, fileIdx: stream.fileIdx)
+        let storedAddonID = stream.addonID.isEmpty ? nil : stream.addonID
+        item.nuvioStream = NuvioStreamRef(
+            type: meta.type, videoId: videoId,
+            addonBase: storedAddonID == nil ? stream.addonBase : "",
+            bingeGroup: stream.bingeGroup, filename: stream.filename,
+            infoHash: stream.infoHash, fileIdx: stream.fileIdx,
+            resolvedAt: stream.url != nil ? Date() : nil,
+            trackers: stream.trackers.isEmpty ? nil : stream.trackers,
+            addonID: storedAddonID
+        )
         return item
     }
 
     /// Debrid and similar links expire: before playing from Continue Watching, ask the same
     /// addon again and take the same release (binge group, else file name), else the first link.
-    func resolve(_ item: MediaItem) async -> MediaItem {
-        if let ref = item.nuvioStream, let hash = ref.infoHash, debrid.isConfigured, let provider = debrid.provider,
-           let r = try? await DebridResolver.resolve(
-               .init(infoHash: hash, trackers: [], fileIdx: ref.fileIdx, filename: ref.filename,
-                     season: item.season, episode: item.episodeNumber),
-               provider: provider, apiKey: debrid.apiKey) {
+    /// Recently resolved items (< 5 min) skip re-resolution to avoid duplicate debrid calls.
+    func resolve(_ item: MediaItem) async throws -> MediaItem {
+        if item.directURL != nil, let t = item.nuvioStream?.resolvedAt, Date().timeIntervalSince(t) < 300 {
+            return item
+        }
+        if let ref = item.nuvioStream, let hash = ref.infoHash {
+            guard debrid.isConfigured, let provider = debrid.provider else { throw DebridError.notConfigured }
+            let r = try await DebridResolver.resolve(
+                .init(infoHash: hash, trackers: ref.trackers ?? [], fileIdx: ref.fileIdx, filename: ref.filename,
+                      season: item.season, episode: item.episodeNumber),
+                provider: provider, apiKey: debrid.apiKey)
             var out = item
             out.directURL = r.url
             out.avPlayerURL = r.url
+            out.nuvioStream?.resolvedAt = Date()
             DiagLog.log("re-resolved \(item.title) via \(provider.label)", "nuvio")
             return out
         }
-        guard let ref = item.nuvioStream,
-              let addon = addons.first(where: { $0.base == ref.addonBase }),
+        guard let ref = item.nuvioStream else { return item }
+        let addon = ref.addonID.flatMap { id in addons.first { $0.id == id } }
+            ?? (!ref.addonBase.isEmpty ? addons.first { $0.base == ref.addonBase } : nil)
+        guard let addon,
               let fresh = try? await streams(addon, type: ref.type, videoId: ref.videoId).filter(\.isPlayable),
               !fresh.isEmpty else { return item }
         let pick = fresh.first { ref.bingeGroup != nil && $0.bingeGroup == ref.bingeGroup }
@@ -421,6 +498,8 @@ final class NuvioClient: ObservableObject {
         out.directURL = pick.url
         out.avPlayerURL = pick.url
         out.httpHeaders = pick.headers.isEmpty ? nil : pick.headers
+        out.userAgent = Self.userAgent(in: pick.headers)
+        out.nuvioStream?.resolvedAt = Date()
         if !pick.subtitles.isEmpty { out.subtitleURLs = pick.subtitles }
         DiagLog.log("re-resolved \(item.title) via \(addon.name)", "nuvio")
         return out
@@ -487,11 +566,16 @@ final class NuvioClient: ObservableObject {
         var rating = m["imdbRating"] as? String
         if rating == nil, let n = m["imdbRating"] as? NSNumber { rating = n.stringValue }
         if rating?.trimmingCharacters(in: .whitespaces).isEmpty == true { rating = nil }   // Cinemeta sends ""
+        let releaseInfo = (m["releaseInfo"] as? String)
+            ?? (m["year"] as? String)
+            ?? (m["year"] as? NSNumber)?.stringValue
+        let runtime = (m["runtime"] as? String)
+            ?? (m["runtime"] as? NSNumber).map { "\($0.intValue) min" }
         return NuvioMeta(id: id, type: (m["type"] as? String) ?? fallbackType, name: name,
                          poster: url("poster"), background: url("background"), logo: url("logo"),
                          description: (m["description"] as? String) ?? (m["overview"] as? String),
-                         releaseInfo: (m["releaseInfo"] as? String) ?? (m["year"] as? String),
-                         runtime: m["runtime"] as? String, genres: (m["genres"] as? [String]) ?? (m["genre"] as? [String]) ?? [],
+                         releaseInfo: releaseInfo,
+                         runtime: runtime, genres: (m["genres"] as? [String]) ?? (m["genre"] as? [String]) ?? [],
                          imdbRating: rating, videos: videos)
     }
 
@@ -505,7 +589,7 @@ final class NuvioClient: ObservableObject {
                   ["http", "https", "smb", "ftp", "rtmp", "rtsp"].contains(scheme) else { return nil }
             return url
         }
-        return NuvioStream(addonName: addon.name, addonBase: addon.base,
+        return NuvioStream(addonID: addon.id, addonName: addon.name, addonBase: addon.base,
                            name: s["name"] as? String,
                            title: (s["title"] as? String) ?? (s["description"] as? String),
                            url: link, infoHash: s["infoHash"] as? String,
@@ -526,6 +610,9 @@ struct NuvioStreamRef: Codable, Hashable {
     /// Debrid-played torrents: asked of the debrid service again rather than the addon.
     var infoHash: String? = nil
     var fileIdx: Int? = nil
+    var resolvedAt: Date? = nil
+    var trackers: [String]? = nil
+    var addonID: String? = nil
 }
 
 enum NuvioError: LocalizedError {

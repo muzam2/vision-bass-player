@@ -71,10 +71,12 @@ final class DebridSettings: ObservableObject {
     }
 
     func check() async {
-        guard let provider, !apiKey.isEmpty else { status = nil; return }
+        guard let targetProvider = provider, !apiKey.isEmpty else { status = nil; return }
+        let targetKey = apiKey
         status = "Checking…"
-        status = await DebridResolver.validate(provider: provider, apiKey: apiKey)
-            ? "Key works" : "Key rejected"
+        let ok = await DebridResolver.validate(provider: targetProvider, apiKey: targetKey)
+        guard provider == targetProvider, apiKey == targetKey else { return }
+        status = ok ? "Key works" : "Key rejected"
     }
 
     private static func account(_ p: DebridProvider) -> String { "debrid.\(p.rawValue)" }
@@ -128,21 +130,43 @@ enum DebridResolver {
         defer {
             if !done { Task { _ = try? await call("DELETE", "\(base)/torrents/delete/\(id)", key: key) } }
         }
-        let (info, _) = try await call("GET", "\(base)/torrents/info/\(id)", key: key)
-        let files: [DebridFile] = (info["files"] as? [[String: Any]] ?? []).compactMap {
-            guard let fid = $0["id"] as? Int, let path = $0["path"] as? String else { return nil }
-            return DebridFile(id: String(fid), name: path, size: ($0["bytes"] as? NSNumber)?.int64Value ?? 0)
+        var files: [DebridFile] = []
+        for attempt in 0..<6 {
+            let (info, sInfo) = try await call("GET", "\(base)/torrents/info/\(id)", key: key)
+            try checkAuth(sInfo)
+            let st = (info["status"] as? String) ?? ""
+            if ["error", "magnet_error", "virus", "dead"].contains(st) {
+                throw DebridError.failed(errorText(info) ?? "Real-Debrid failed (\(st)).")
+            }
+            files = (info["files"] as? [[String: Any]] ?? []).compactMap {
+                guard let fid = $0["id"] as? Int, let path = $0["path"] as? String else { return nil }
+                return DebridFile(id: String(fid), name: path, size: ($0["bytes"] as? NSNumber)?.int64Value ?? 0)
+            }
+            if st != "magnet_conversion" && !files.isEmpty { break }
+            if attempt < 5 { try await Task.sleep(nanoseconds: 500_000_000) }
         }
         // Real-Debrid numbers files from 1 in torrent order, so fileIdx (0-based) maps to id+1.
         guard let file = choose(files, r, idForIndex: { String($0 + 1) }) else { throw DebridError.noVideoFile }
-        _ = try await call("POST", "\(base)/torrents/selectFiles/\(id)", key: key, form: ["files": file.id])
+        let (sel, sSel) = try await call("POST", "\(base)/torrents/selectFiles/\(id)", key: key, form: ["files": file.id])
+        try checkAuth(sSel)
+        guard (200..<300).contains(sSel) else {
+            throw DebridError.failed(errorText(sel) ?? "Real-Debrid rejected file selection (HTTP \(sSel)).")
+        }
         // A cached torrent is "downloaded" at once; anything else would have to download first.
         var link: String?
         for attempt in 0..<4 {
-            let (after, _) = try await call("GET", "\(base)/torrents/info/\(id)", key: key)
-            if (after["status"] as? String) == "downloaded", let l = (after["links"] as? [String])?.first {
+            let (after, sAfter) = try await call("GET", "\(base)/torrents/info/\(id)", key: key)
+            try checkAuth(sAfter)
+            let st = (after["status"] as? String) ?? ""
+            if st == "downloaded", let l = (after["links"] as? [String])?.first {
                 link = l
                 break
+            }
+            if st == "downloading" || st == "queued" {
+                throw DebridError.notCached("Real-Debrid")
+            }
+            if ["error", "magnet_error", "virus", "dead"].contains(st) {
+                throw DebridError.failed(errorText(after) ?? "Real-Debrid failed (\(st)).")
             }
             if attempt < 3 { try await Task.sleep(nanoseconds: 700_000_000) }
         }
@@ -166,19 +190,36 @@ enum DebridResolver {
         let data = created["data"] as? [String: Any]
         guard (created["success"] as? Bool) != false,
               let tid = (data?["torrent_id"] as? Int) ?? (data?["id"] as? Int) else {
-            let msg = errorText(created) ?? ""
-            if msg.lowercased().contains("cach") || created["success"] as? Bool == false { throw DebridError.notCached("TorBox") }
-            throw DebridError.failed(msg.isEmpty ? "TorBox didn't take the magnet." : msg)
+            let errCode = (created["error"] as? String) ?? ""
+            let detail = (created["detail"] as? String) ?? (created["message"] as? String) ?? ""
+            let combined = [errCode, detail].filter { !$0.isEmpty }.joined(separator: ": ")
+            let upper = errCode.uppercased()
+            if combined.lowercased().contains("cach") || upper == "NO_CACHED_TORRENT" || upper == "NOT_CACHED" {
+                throw DebridError.notCached("TorBox")
+            }
+            throw DebridError.failed(combined.isEmpty ? "TorBox didn't take the magnet." : combined)
         }
-        let (list, _) = try await call("GET", "\(base)/torrents/mylist?id=\(tid)&bypass_cache=true", key: key)
+        let (list, sList) = try await call("GET", "\(base)/torrents/mylist?id=\(tid)&bypass_cache=true", key: key)
+        try checkAuth(sList)
         let files: [DebridFile] = ((list["data"] as? [String: Any])?["files"] as? [[String: Any]] ?? []).compactMap {
             guard let fid = $0["id"] as? Int else { return nil }
             let name = ($0["name"] as? String) ?? ($0["short_name"] as? String) ?? ""
             return DebridFile(id: String(fid), name: name, size: ($0["size"] as? NSNumber)?.int64Value ?? 0)
         }
         guard let file = choose(files, r, idForIndex: { String($0) }) else { throw DebridError.noVideoFile }
-        let (dl, _) = try await call("GET", "\(base)/torrents/requestdl?torrent_id=\(tid)&file_id=\(file.id)&zip_link=false&redirect=false", key: key)
-        guard let url = (dl["data"] as? String).flatMap(URL.init(string:)) else {
+        var dlComps = URLComponents(string: "\(base)/torrents/requestdl")
+        dlComps?.queryItems = [
+            .init(name: "token", value: key),
+            .init(name: "torrent_id", value: String(tid)),
+            .init(name: "file_id", value: file.id),
+            .init(name: "zip_link", value: "false"),
+            .init(name: "redirect", value: "false"),
+        ]
+        guard let dlURL = dlComps?.url?.absoluteString else { throw DebridError.failed("Bad TorBox URL") }
+        let (dl, sDl) = try await call("GET", dlURL, key: key)
+        try checkAuth(sDl)
+        guard (dl["success"] as? Bool) != false,
+              let url = (dl["data"] as? String).flatMap(URL.init(string:)) else {
             throw DebridError.failed(errorText(dl) ?? "TorBox gave no download link.")
         }
         return Result(url: url, filename: file.leafName)
@@ -222,8 +263,11 @@ enum DebridResolver {
         let videos = files.filter { videoExtensions.contains(($0.name as NSString).pathExtension.lowercased()) }
         let pool = videos.isEmpty ? files : videos
         guard !pool.isEmpty else { return nil }
-        if let want = r.filename?.lowercased(), let f = pool.first(where: { $0.leafName.lowercased() == want }) {
-            return f
+        if let want = r.filename, !want.isEmpty {
+            let wantLeaf = (want as NSString).lastPathComponent.lowercased()
+            if let f = pool.first(where: { $0.leafName.lowercased() == wantLeaf }) {
+                return f
+            }
         }
         if let s = r.season, let e = r.episode {
             let patterns = [

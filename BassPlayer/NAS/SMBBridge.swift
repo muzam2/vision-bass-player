@@ -5,7 +5,7 @@ import AMSMB2
 /// SMB without FFmpeg: shares are read with libsmb2 (AMSMB2) and handed to the players over a
 /// loopback HTTP server that understands byte ranges:
 ///
-///     http://127.0.0.1:<port>/smb/<share id>/<path in share>
+///     http://127.0.0.1:<port>/smb/<token>/<share id>/<path in share>
 ///
 /// FFmpeg and AVPlayer both speak HTTP ranges, so one bridge serves every backend (an MV-HEVC
 /// file on the NAS can go to AVPlayer, which cannot open smb:// itself) and FFmpeg no longer
@@ -20,22 +20,48 @@ final class SMBBridge: @unchecked Sendable {
     struct Entry: Sendable {
         let share: NASShare
         let password: String
-        /// host[:port] and, if the address was host/share, the share name.
-        var host: String {
+
+        private var addressParts: [String] {
             var a = share.address.trimmingCharacters(in: .whitespacesAndNewlines)
             if a.lowercased().hasPrefix("smb://") { a.removeFirst(6) }
-            return String(a.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: true).first ?? "")
+            return a.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
         }
+
+        /// host[:port] and, if the address was host/share[/subpath], the share name and subfolder.
+        var host: String { addressParts.first ?? "" }
         var fixedShare: String? {
-            var a = share.address.trimmingCharacters(in: .whitespacesAndNewlines)
-            if a.lowercased().hasPrefix("smb://") { a.removeFirst(6) }
-            let parts = a.split(separator: "/", omittingEmptySubsequences: true)
-            return parts.count > 1 ? String(parts[1]) : nil
+            let parts = addressParts
+            return parts.count > 1 ? parts[1] : nil
         }
+        var baseSubpath: String {
+            let parts = addressParts
+            return parts.count > 2 ? parts.dropFirst(2).joined(separator: "/") : ""
+        }
+
+        func hasSameConnectionConfig(as other: Entry) -> Bool {
+            host == other.host
+                && fixedShare == other.fixedShare
+                && baseSubpath == other.baseSubpath
+                && share.username == other.share.username
+                && share.domain == other.share.domain
+                && password == other.password
+        }
+
         /// Split an app-level path ("Films/x.mkv", or "video/Films/x.mkv" when the address
         /// named no share) into the SMB share and the path inside it.
         func locate(_ path: String) -> (shareName: String, path: String)? {
-            if let s = fixedShare { return (s, path) }
+            if let s = fixedShare {
+                let trimmed = path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                let combined: String
+                if baseSubpath.isEmpty {
+                    combined = trimmed
+                } else if trimmed.isEmpty {
+                    combined = baseSubpath
+                } else {
+                    combined = baseSubpath + "/" + trimmed
+                }
+                return (s, combined)
+            }
             let comps = path.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
             guard let first = comps.first else { return nil }
             return (first, comps.dropFirst().joined(separator: "/"))
@@ -43,6 +69,7 @@ final class SMBBridge: @unchecked Sendable {
     }
 
     private let lock = NSLock()
+    private let token = UUID().uuidString
     private var entries: [UUID: Entry] = [:]
     private var idle: [String: [SMB2Manager]] = [:]     // key: share id + share name
     private let server = LoopbackHTTPServer()
@@ -55,11 +82,26 @@ final class SMBBridge: @unchecked Sendable {
 
     /// Called by `NASClient` whenever its saved shares change.
     func update(_ shares: [(NASShare, String)]) {
+        let updated = Dictionary(uniqueKeysWithValues: shares.map { ($0.0.id, Entry(share: $0.0, password: $0.1)) })
+        var evicted: [SMB2Manager] = []
         lock.lock()
-        let gone = Set(entries.keys).subtracting(shares.map { $0.0.id })
-        entries = Dictionary(uniqueKeysWithValues: shares.map { ($0.0.id, Entry(share: $0.0, password: $0.1)) })
-        for id in gone { idle = idle.filter { !$0.key.hasPrefix(id.uuidString) } }
+        var staleIDs = Set(entries.keys).subtracting(updated.keys)
+        for (id, old) in entries {
+            if let new = updated[id], !old.hasSameConnectionConfig(as: new) {
+                staleIDs.insert(id)
+            }
+        }
+        entries = updated
+        if !staleIDs.isEmpty {
+            for (key, managers) in idle {
+                if staleIDs.contains(where: { key.hasPrefix($0.uuidString + "/") }) {
+                    evicted.append(contentsOf: managers)
+                    idle.removeValue(forKey: key)
+                }
+            }
+        }
         lock.unlock()
+        for m in evicted { m.disconnectShare(completionHandler: nil) }
     }
 
     private func entry(_ id: UUID) -> Entry? {
@@ -75,7 +117,7 @@ final class SMBBridge: @unchecked Sendable {
         let encoded = path.split(separator: "/", omittingEmptySubsequences: true)
             .map { $0.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.subtracting(CharacterSet(charactersIn: "/;?#"))) ?? String($0) }
             .joined(separator: "/")
-        return URL(string: "http://127.0.0.1:\(port)/smb/\(shareID.uuidString)/\(encoded)")
+        return URL(string: "http://127.0.0.1:\(port)/smb/\(token)/\(shareID.uuidString)/\(encoded)")
     }
 
     // MARK: Browsing
@@ -85,15 +127,29 @@ final class SMBBridge: @unchecked Sendable {
         guard let entry = entry(shareID) else { throw BridgeError.unknownShare }
         if entry.fixedShare == nil, path.isEmpty {
             let m = try manager(for: entry)
+            defer { m.disconnectShare(completionHandler: nil) }
             let shares = try await m.listShares(enumerateHidden: false)   // connects IPC$ itself
-            m.disconnectShare(completionHandler: nil)
             return shares.map { NASEntry(name: $0.name, isDirectory: true, size: 0, path: $0.name) }
         }
         guard let loc = entry.locate(path) else { throw BridgeError.badPath }
         let (shareName, inner) = loc
-        let m = try await acquire(entry, shareName: shareName)
-        defer { release(m, entry: entry, shareName: shareName) }
-        let items = try await m.contentsOfDirectory(atPath: inner)
+        let (first, fromPool) = try await acquire(entry, shareName: shareName)
+        let items: [[URLResourceKey: Any]]
+        do {
+            items = try await first.contentsOfDirectory(atPath: inner)
+            release(first, entry: entry, shareName: shareName)
+        } catch {
+            first.disconnectShare(completionHandler: nil)
+            guard fromPool else { throw error }
+            let fresh = try await connect(entry, shareName: shareName)
+            do {
+                items = try await fresh.contentsOfDirectory(atPath: inner)
+                release(fresh, entry: entry, shareName: shareName)
+            } catch {
+                fresh.disconnectShare(completionHandler: nil)
+                throw error
+            }
+        }
         return items.compactMap { attrs in
             guard let name = attrs[.nameKey] as? String, name != ".", name != ".." else { return nil }
             let isDir = (attrs[.isDirectoryKey] as? Bool) ?? false
@@ -119,16 +175,16 @@ final class SMBBridge: @unchecked Sendable {
         return m
     }
 
-    private func acquire(_ entry: Entry, shareName: String) async throws -> SMB2Manager {
+    private func acquire(_ entry: Entry, shareName: String) async throws -> (manager: SMB2Manager, fromPool: Bool) {
         let key = entry.share.id.uuidString + "/" + shareName
         lock.lock()
         if var list = idle[key], let m = list.popLast() {
             idle[key] = list
             lock.unlock()
-            return m
+            return (m, true)
         }
         lock.unlock()
-        return try await connect(entry, shareName: shareName)
+        return (try await connect(entry, shareName: shareName), false)
     }
 
     private func release(_ m: SMB2Manager, entry: Entry, shareName: String) {
@@ -154,22 +210,58 @@ final class SMBBridge: @unchecked Sendable {
     }
 
     private func serve(_ request: LoopbackHTTPServer.Request, _ responder: LoopbackHTTPServer.Responder) {
-        // /smb/<uuid>/<percent-encoded path>
-        let comps = request.path.split(separator: "/", maxSplits: 2, omittingEmptySubsequences: true).map(String.init)
-        guard comps.count == 3, comps[0] == "smb", let id = UUID(uuidString: comps[1]),
-              let entry = entry(id), let path = comps[2].removingPercentEncoding,
+        // /smb/<token>/<uuid>/<percent-encoded path>
+        let comps = request.path.split(separator: "/", maxSplits: 3, omittingEmptySubsequences: true).map(String.init)
+        guard comps.count == 4, comps[0] == "smb" else {
+            responder.send(status: 404, headers: ["Content-Length": "0", "Connection": "close"], body: nil); return
+        }
+        guard comps[1] == token else {
+            responder.send(status: 403, headers: ["Content-Length": "0", "Connection": "close"], body: nil); return
+        }
+        guard let id = UUID(uuidString: comps[2]),
+              let entry = entry(id), let path = comps[3].removingPercentEncoding,
               let loc = entry.locate(path), !loc.path.isEmpty else {
-            responder.send(status: 404, headers: ["Content-Length": "0"], body: nil); return
+            responder.send(status: 404, headers: ["Content-Length": "0", "Connection": "close"], body: nil); return
         }
         let (shareName, inner) = loc
         Task.detached(priority: .userInitiated) { [self] in
-            var manager: SMB2Manager?
+            var activeManager: SMB2Manager?
             do {
-                let m = try await acquire(entry, shareName: shareName)
-                manager = m
-                let attrs = try await m.attributesOfItem(atPath: inner)
+                let (initial, fromPool) = try await acquire(entry, shareName: shareName)
+                activeManager = initial
+                let attrs: [URLResourceKey: Any]
+                do {
+                    attrs = try await initial.attributesOfItem(atPath: inner)
+                } catch {
+                    guard fromPool else { throw error }
+                    initial.disconnectShare(completionHandler: nil)
+                    activeManager = nil
+                    let fresh = try await connect(entry, shareName: shareName)
+                    activeManager = fresh
+                    attrs = try await fresh.attributesOfItem(atPath: inner)
+                }
+                guard let m = activeManager else { return }
                 let size = (attrs[.fileSizeKey] as? Int64) ?? Int64((attrs[.fileSizeKey] as? Int) ?? 0)
-                let range = request.range(fileSize: size)
+                let range: ClosedRange<Int64>?
+                switch request.range(fileSize: size) {
+                case .none:
+                    range = nil
+                case .valid(let r):
+                    range = r
+                case .unsatisfiable:
+                    responder.send(
+                        status: 416,
+                        headers: [
+                            "Accept-Ranges": "bytes",
+                            "Content-Range": "bytes */\(size)",
+                            "Content-Length": "0",
+                            "Connection": "close",
+                        ],
+                        body: nil
+                    )
+                    release(m, entry: entry, shareName: shareName)
+                    return
+                }
                 var headers = [
                     "Accept-Ranges": "bytes",
                     "Content-Type": Self.contentType(for: inner),
@@ -178,7 +270,7 @@ final class SMBBridge: @unchecked Sendable {
                 ]
                 if let r = range { headers["Content-Range"] = "bytes \(r.lowerBound)-\(r.upperBound)/\(size)" }
                 let status = range == nil ? 200 : 206
-                if request.method == "HEAD" || size == 0 || (range.map { $0.isEmpty } ?? false) {
+                if request.method == "HEAD" || size == 0 {
                     responder.send(status: status, headers: headers, body: nil)
                     release(m, entry: entry, shareName: shareName)
                     return
@@ -196,15 +288,18 @@ final class SMBBridge: @unchecked Sendable {
                 }
                 let wasOpen = responder.isOpen
                 responder.finish()
-                if let streamError, wasOpen {
-                    DiagLog.log("smb stream ended early: \(streamError.localizedDescription)", "nas")
+                if let streamError {
+                    if wasOpen {
+                        DiagLog.log("smb stream ended early: \(streamError.localizedDescription)", "nas")
+                    }
+                    m.disconnectShare(completionHandler: nil)
+                } else {
+                    release(m, entry: entry, shareName: shareName)
                 }
-                // A connection whose read was cut short mid-file is still healthy; reuse it.
-                release(m, entry: entry, shareName: shareName)
             } catch {
                 DiagLog.log("smb request failed (\(inner)): \(error.localizedDescription)", "nas")
                 responder.send(status: 404, headers: ["Content-Length": "0", "Connection": "close"], body: nil)
-                if let manager { manager.disconnectShare(completionHandler: nil) }
+                if let activeManager { activeManager.disconnectShare(completionHandler: nil) }
             }
         }
     }
@@ -246,23 +341,36 @@ final class SMBBridge: @unchecked Sendable {
 /// GET/HEAD with Range. Just enough for FFmpeg's and AVPlayer's HTTP clients.
 final class LoopbackHTTPServer: @unchecked Sendable {
     struct Request {
+        enum RangeResult {
+            case none
+            case valid(ClosedRange<Int64>)
+            case unsatisfiable
+        }
+
         let method: String
         let path: String
         let headers: [String: String]
 
         /// Closed byte range from a `Range: bytes=a-b` / `bytes=a-` / `bytes=-n` header, clamped
-        /// to the file; nil when there is no (usable) Range header.
-        func range(fileSize: Int64) -> ClosedRange<Int64>? {
-            guard let raw = headers["range"]?.lowercased(), raw.hasPrefix("bytes=") else { return nil }
+        /// to the file; `.none` when there is no usable Range header, `.unsatisfiable` for 416.
+        func range(fileSize: Int64) -> RangeResult {
+            guard let raw = headers["range"]?.lowercased(), raw.hasPrefix("bytes=") else { return .none }
             let spec = raw.dropFirst(6).split(separator: ",").first.map(String.init) ?? ""
             let parts = spec.split(separator: "-", omittingEmptySubsequences: false).map { String($0).trimmingCharacters(in: .whitespaces) }
-            guard parts.count == 2, fileSize > 0 else { return nil }
-            if parts[0].isEmpty, let n = Int64(parts[1]) {                       // bytes=-n (suffix)
-                return max(0, fileSize - n)...(fileSize - 1)
+            guard parts.count == 2 else { return .none }
+            if parts[0].isEmpty {                                                 // bytes=-n (suffix)
+                guard let n = Int64(parts[1]) else { return .none }
+                guard fileSize > 0, n > 0 else { return .unsatisfiable }
+                return .valid(max(0, fileSize - n)...(fileSize - 1))
             }
-            guard let start = Int64(parts[0]), start < fileSize else { return 0...(-1) }
-            let end = Int64(parts[1]).map { min($0, fileSize - 1) } ?? (fileSize - 1)
-            return start...max(start - 1, end)
+            guard let start = Int64(parts[0]), start >= 0 else { return .none }
+            if parts[1].isEmpty {                                                 // bytes=start-
+                guard fileSize > 0, start < fileSize else { return .unsatisfiable }
+                return .valid(start...(fileSize - 1))
+            }
+            guard let rawEnd = Int64(parts[1]) else { return .none }
+            guard rawEnd >= start, fileSize > 0, start < fileSize else { return .unsatisfiable }
+            return .valid(start...min(rawEnd, fileSize - 1))
         }
     }
 
@@ -271,13 +379,14 @@ final class LoopbackHTTPServer: @unchecked Sendable {
         private let connection: NWConnection
         private let lock = NSLock()
         private var open = true
+        private var finished = false
         fileprivate init(connection: NWConnection) { self.connection = connection }
 
         var isOpen: Bool { lock.lock(); defer { lock.unlock() }; return open }
         fileprivate func markClosed() { lock.lock(); open = false; lock.unlock() }
 
         private func headData(status: Int, headers: [String: String]) -> Data {
-            let reason = [200: "OK", 206: "Partial Content", 404: "Not Found", 416: "Range Not Satisfiable", 500: "Internal Server Error"][status] ?? "OK"
+            let reason = [200: "OK", 206: "Partial Content", 403: "Forbidden", 404: "Not Found", 416: "Range Not Satisfiable", 500: "Internal Server Error"][status] ?? "OK"
             var s = "HTTP/1.1 \(status) \(reason)\r\n"
             for (k, v) in headers { s += "\(k): \(v)\r\n" }
             s += "\r\n"
@@ -285,14 +394,24 @@ final class LoopbackHTTPServer: @unchecked Sendable {
         }
 
         func sendHead(status: Int, headers: [String: String]) {
-            connection.send(content: headData(status: status, headers: headers), completion: .contentProcessed { _ in })
+            connection.send(content: headData(status: status, headers: headers), completion: .contentProcessed { [self] error in
+                if error != nil { markClosed() }
+            })
         }
 
         /// Complete response (head + optional body) then close.
         func send(status: Int, headers: [String: String], body: Data?) {
+            lock.lock()
+            let alreadyFinished = finished
+            open = false
+            finished = true
+            lock.unlock()
+            guard !alreadyFinished else { return }
             var data = headData(status: status, headers: headers)
             if let body { data.append(body) }
-            connection.send(content: data, isComplete: true, completion: .contentProcessed { [self] _ in finish() })
+            connection.send(content: data, isComplete: true, completion: .contentProcessed { [connection] _ in
+                connection.cancel()
+            })
         }
 
         /// Send one body chunk and wait until the socket has taken it. False once the client is gone.
@@ -303,12 +422,21 @@ final class LoopbackHTTPServer: @unchecked Sendable {
                 if error != nil { markClosed() }
                 sem.signal()
             })
-            sem.wait()
+            if sem.wait(timeout: .now() + 30) == .timedOut {
+                markClosed()
+                connection.cancel()
+                return false
+            }
             return isOpen
         }
 
         func finish() {
-            markClosed()
+            lock.lock()
+            let alreadyFinished = finished
+            open = false
+            finished = true
+            lock.unlock()
+            guard !alreadyFinished else { return }
             connection.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { [connection] _ in
                 connection.cancel()
             })
@@ -317,16 +445,19 @@ final class LoopbackHTTPServer: @unchecked Sendable {
 
     var handler: ((Request, Responder) -> Void)?
     private let queue = DispatchQueue(label: "bassplayer.smb.http", qos: .userInitiated, attributes: .concurrent)
-    private let lock = NSLock()
+    private let condition = NSCondition()
     private var listener: NWListener?
     private var port: UInt16?
-    private var ready = DispatchSemaphore(value: 0)
+    private var starting = false
 
     /// Start listening if needed; returns the port (nil if the listener could not start).
     func ensureStarted() -> UInt16? {
-        lock.lock()
-        if let port { lock.unlock(); return port }
-        if listener == nil {
+        condition.lock()
+        if let port {
+            condition.unlock()
+            return port
+        }
+        if !starting && listener == nil {
             do {
                 let params = NWParameters.tcp
                 params.requiredLocalEndpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: .any)
@@ -337,30 +468,54 @@ final class LoopbackHTTPServer: @unchecked Sendable {
                     guard let self else { return }
                     switch state {
                     case .ready:
-                        self.lock.lock(); self.port = l.port?.rawValue; self.lock.unlock()
+                        self.condition.lock()
+                        if self.listener === l {
+                            self.port = l.port?.rawValue
+                            self.starting = false
+                            self.condition.broadcast()
+                        }
+                        self.condition.unlock()
                         DiagLog.log("smb bridge listening on 127.0.0.1:\(l.port?.rawValue ?? 0)", "nas")
-                        self.ready.signal()
                     case .failed(let e):
                         DiagLog.log("smb bridge listener failed: \(e)", "nas")
-                        self.lock.lock(); self.listener = nil; self.lock.unlock()
-                        self.ready.signal()
+                        self.condition.lock()
+                        if self.listener === l {
+                            self.listener = nil
+                            self.port = nil
+                            self.starting = false
+                            self.condition.broadcast()
+                        }
+                        self.condition.unlock()
+                    case .cancelled:
+                        self.condition.lock()
+                        if self.listener === l {
+                            self.listener = nil
+                            self.port = nil
+                            self.starting = false
+                            self.condition.broadcast()
+                        }
+                        self.condition.unlock()
                     default: break
                     }
                 }
                 listener = l
-                lock.unlock()
+                starting = true
+                condition.unlock()
                 l.start(queue: queue)
+                condition.lock()
             } catch {
-                lock.unlock()
+                condition.unlock()
                 DiagLog.log("smb bridge could not start: \(error)", "nas")
                 return nil
             }
-        } else {
-            lock.unlock()
         }
-        _ = ready.wait(timeout: .now() + 3)
-        lock.lock(); defer { lock.unlock() }
-        return port
+        let deadline = Date().addingTimeInterval(3)
+        while port == nil && starting {
+            if !condition.wait(until: deadline) { break }
+        }
+        let p = port
+        condition.unlock()
+        return p
     }
 
     private func accept(_ connection: NWConnection) {
@@ -391,7 +546,18 @@ final class LoopbackHTTPServer: @unchecked Sendable {
         let lines = head.components(separatedBy: "\r\n")
         let reqParts = lines.first?.split(separator: " ").map(String.init) ?? []
         let responder = Responder(connection: connection)
-        guard reqParts.count >= 2 else { responder.send(status: 500, headers: ["Content-Length": "0"], body: nil); return }
+        connection.stateUpdateHandler = { [weak responder] state in
+            switch state {
+            case .failed(let e):
+                DiagLog.log("smb http connection failed: \(e)", "nas")
+                responder?.markClosed()
+            case .cancelled:
+                responder?.markClosed()
+            default:
+                break
+            }
+        }
+        guard reqParts.count >= 2 else { responder.send(status: 500, headers: ["Content-Length": "0", "Connection": "close"], body: nil); return }
         var headers: [String: String] = [:]
         for line in lines.dropFirst() {
             if let i = line.firstIndex(of: ":") {

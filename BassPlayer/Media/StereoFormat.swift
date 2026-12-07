@@ -35,7 +35,7 @@ enum StereoFormat: String, CaseIterable, Identifiable, Codable {
         }
     }
 
-    var isStereo: Bool { isPacked || self == .mvHEVC }
+    var isStereo: Bool { isPacked || self == .mvHEVC || self == .mvcPacked }
 
     /// Normalised rect of the LEFT eye within a packed frame (texture space, origin top-left).
     var leftEyeRect: CGRect {
@@ -83,20 +83,23 @@ enum StereoFormat: String, CaseIterable, Identifiable, Codable {
     /// Best guess from file name / title tokens and the frame size. Conservative: returns nil
     /// unless something explicitly says 3D.
     static func detect(name: String?, path: String?, width: Int?, height: Int?, codecTag: String?) -> StereoFormat? {
-        let text = ((name ?? "") + " " + (path ?? "")).lowercased()
-            .replacingOccurrences(of: "_", with: " ")
-            .replacingOccurrences(of: ".", with: " ")
-            .replacingOccurrences(of: "-", with: " ")
-        let tokens = Set(text.split(separator: " ").map(String.init))
-        func has(_ t: String...) -> Bool { t.contains { tokens.contains($0) } }
+        let raw = ((name ?? "") + " " + (path ?? "")).lowercased()
+        let tokenList = raw.components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }
+        let tokens = Set(tokenList)
+        let padded = " " + tokenList.joined(separator: " ") + " "
+        func has(_ t: String...) -> Bool {
+            t.contains { term in
+                term.contains(" ") ? padded.contains(" \(term) ") : tokens.contains(term)
+            }
+        }
 
-        if has("mvhevc", "mv hevc", "spatial") || text.contains("mv hevc") || (codecTag ?? "").lowercased().contains("hvc1") && text.contains("spatial") {
+        if has("mvhevc", "mv hevc", "spatial") || ((codecTag ?? "").lowercased().contains("hvc1") && has("spatial")) {
             return .mvHEVC
         }
-        let says3D = has("3d") || text.contains(" 3d ")
-        if has("hsbs", "h sbs", "halfsbs", "half sbs", "sbs50") || text.contains("half sbs") { return .sbsHalf }
-        if has("fsbs", "fullsbs") || text.contains("full sbs") { return .sbsFull }
-        if has("hou", "htab", "halfou", "half ou", "half tab") || text.contains("half ou") { return .tabHalf }
+        let says3D = has("3d")
+        if has("hsbs", "h sbs", "halfsbs", "half sbs", "sbs50") { return .sbsHalf }
+        if has("fsbs", "fullsbs", "full sbs") { return .sbsFull }
+        if has("hou", "htab", "halfou", "half ou", "half tab") { return .tabHalf }
         if has("fou", "ftab", "fullou", "full ou", "full tab") { return .tabFull }
         if has("mvc", "frame packed", "framepacked") { return .mvcPacked }
         if has("sbs") { return (width ?? 0) >= 3000 ? .sbsFull : .sbsHalf }

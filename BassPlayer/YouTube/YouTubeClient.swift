@@ -132,13 +132,22 @@ final class YouTubeClient: ObservableObject, MediaServerClient {
             continuation = page.continuation
             canLoadMore = continuation != nil
         } catch {
+            guard generation == feedGeneration else { return }
             errorMessage = "YouTube: \(error.localizedDescription)"
         }
     }
 
     func signOutAccount() async {
         await account.signOut()
-        if feed != .search { items = []; playlists = []; feed = .search }
+        if feed != .search {
+            feedGeneration += 1
+            items = []
+            playlists = []
+            continuation = nil
+            canLoadMore = false
+            isBusy = false
+            feed = .search
+        }
     }
 
     /// No account needed.
@@ -159,8 +168,10 @@ final class YouTubeClient: ObservableObject, MediaServerClient {
     func loadLibrary() async {
         guard !demoMode else { return }
         if feed != .search { await load(feed: feed); return }
-        if !lastQuery.isEmpty { await search(lastQuery); return }
-        if !query.isEmpty { await search(query); return }
+        let prev = lastQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !prev.isEmpty { await search(prev); return }
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !q.isEmpty { await search(q); return }
         errorMessage = nil
     }
 
@@ -177,22 +188,44 @@ final class YouTubeClient: ObservableObject, MediaServerClient {
 
     func search(_ text: String) async {
         let q = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !q.isEmpty else { await loadLibrary(); return }
+        guard !q.isEmpty else {
+            if feed != .search {
+                await load(feed: feed)
+            } else {
+                let prev = lastQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !prev.isEmpty { await search(prev) } else { errorMessage = nil }
+            }
+            return
+        }
         feedGeneration += 1
+        let generation = feedGeneration
         feed = .search
         playlists = []
+        continuation = nil
         canLoadMore = false
-        isBusy = true; defer { isBusy = false }
+        isBusy = true; defer { if generation == feedGeneration { isBusy = false } }
         errorMessage = nil
         do {
-            if let id = InnerTubeClient.videoId(from: q) {
-                let s = try await api.streams(videoId: id, maxHeight: maxHeight, preferHDR: preferHDR)
-                items = [mediaItem(from: s, id: id)]
+            if let match = InnerTubeClient.videoIdMatch(from: q) {
+                do {
+                    let s = try await api.streams(videoId: match.id, maxHeight: maxHeight, preferHDR: preferHDR)
+                    guard generation == feedGeneration else { return }
+                    items = [mediaItem(from: s, id: match.id)]
+                } catch {
+                    guard !match.fromURL else { throw error }
+                    let found = try await api.search(q).map(mediaItem)
+                    guard generation == feedGeneration else { return }
+                    items = found
+                }
             } else {
-                items = try await api.search(q).map(mediaItem)
+                let found = try await api.search(q).map(mediaItem)
+                guard generation == feedGeneration else { return }
+                items = found
             }
+            guard generation == feedGeneration else { return }
             lastQuery = q
         } catch {
+            guard generation == feedGeneration else { return }
             errorMessage = "YouTube: \(error.localizedDescription)"
         }
     }

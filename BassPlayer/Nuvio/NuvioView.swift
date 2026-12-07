@@ -38,14 +38,19 @@ struct NuvioView: View {
             .sheet(isPresented: $showAddons) { NuvioAddonsView() }
             .task { await nuvio.loadRows(ifOlderThan: 600) }
             .task(id: query) {
-                guard !query.isEmpty else { results = []; return }
+                let current = query
+                guard !current.isEmpty else {
+                    results = []
+                    searching = false
+                    return
+                }
                 try? await Task.sleep(nanoseconds: 450_000_000)   // wait for typing to pause
                 guard !Task.isCancelled else { return }
                 searching = true
-                let found = await nuvio.search(query)
+                defer { if query == current || query.isEmpty { searching = false } }
+                let found = await nuvio.search(current)
                 guard !Task.isCancelled else { return }
                 results = found
-                searching = false
             }
         }
     }
@@ -243,6 +248,7 @@ struct NuvioStreamsList: View {
     @State private var groups: [NuvioStreamGroup]?
     @State private var resolving: UUID?
     @State private var failure: (id: UUID, text: String)?
+    @State private var resolveTask: Task<Void, Never>?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
@@ -271,6 +277,10 @@ struct NuvioStreamsList: View {
         .task(id: video?.id ?? meta.id) {
             groups = nil
             groups = await nuvio.streams(type: meta.type, videoId: video?.id ?? meta.id)
+        }
+        .onDisappear {
+            resolveTask?.cancel()
+            resolveTask = nil
         }
     }
 
@@ -310,16 +320,20 @@ struct NuvioStreamsList: View {
     }
 
     private func play(_ s: NuvioStream) {
+        resolveTask?.cancel()
         failure = nil
         resolving = s.id
-        Task {
+        resolveTask = Task {
+            defer { if resolving == s.id { resolving = nil } }
             do {
                 let item = try await nuvio.prepareItem(meta: meta, video: video, stream: s)
+                guard !Task.isCancelled else { return }
                 library.play(item)
+            } catch is CancellationError {
             } catch {
+                guard !Task.isCancelled else { return }
                 failure = (s.id, error.localizedDescription)
             }
-            resolving = nil
         }
     }
 }

@@ -30,7 +30,12 @@ enum ExternalPlayLink {
 
         let title = value("filename") ?? value("title") ?? fallbackTitle(for: stream)
         let subtitles = query.filter { $0.name.lowercased() == "sub" }
-            .compactMap { $0.value }.compactMap { URL(string: $0) }
+            .compactMap { $0.value }
+            .compactMap { URL(string: $0) }
+            .filter {
+                guard let s = $0.scheme?.lowercased() else { return false }
+                return s == "http" || s == "https"
+            }
         let ext = (stream.path as NSString).pathExtension.lowercased()
 
         var item = MediaItem(
@@ -54,7 +59,7 @@ enum ExternalPlayLink {
     /// Something readable when the sender gave no title: the file name without its extension.
     private static func fallbackTitle(for stream: URL) -> String {
         let name = (stream.lastPathComponent as NSString).deletingPathExtension
-        return name.isEmpty || name == "/" ? (stream.host ?? "Stream") : name.removingPercentEncoding ?? name
+        return name.isEmpty || name == "/" ? (stream.host ?? "Stream") : name
     }
 
     /// FNV-1a: the same id for the same stream across launches (resume position, recents),

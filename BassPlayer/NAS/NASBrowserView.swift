@@ -62,17 +62,21 @@ struct NASFolderView: View {
     @State private var loading = true
     @State private var error: String?
 
+    private var visibleEntries: [NASEntry] {
+        entries.filter { $0.isDirectory || $0.isVideo }
+    }
+
     var body: some View {
         Group {
             if loading {
                 ProgressView("Listing…")
             } else if let error {
                 ContentUnavailableView("Can't open folder", systemImage: "exclamationmark.triangle", description: Text(error))
-            } else if entries.isEmpty {
+            } else if visibleEntries.isEmpty {
                 ContentUnavailableView("Empty", systemImage: "folder")
             } else {
                 List {
-                    ForEach(entries.filter { $0.isDirectory || $0.isVideo }) { e in
+                    ForEach(visibleEntries) { e in
                         if e.isDirectory {
                             NavigationLink(value: NASLocation(share: location.share, path: e.path)) {
                                 Label(e.name, systemImage: "folder")
