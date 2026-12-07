@@ -155,6 +155,7 @@ final class ChiakiSession {
     var onEvent: ((Event) -> Void)?
 
     private var handle: OpaquePointer?
+    private var stopped = false
     private let handleLock = NSLock()
     private var host: [CChar] = []
 
@@ -212,13 +213,27 @@ final class ChiakiSession {
             me.onEvent?(out)
         }
 
+        handleLock.lock()
+        if stopped {
+            handleLock.unlock()
+            throw CancellationError()
+        }
+        handleLock.unlock()
+
         var err: Int32 = 0
         let h = host.withUnsafeBufferPointer { hostPtr -> OpaquePointer? in
             cfg.host = hostPtr.baseAddress
             return rp_session_start(&cfg, cb, &err)
         }
         guard let h else { throw ChiakiRegistration.Failure(errorDescription: Chiaki.errorText(err)) }
-        handleLock.lock(); handle = h; handleLock.unlock()
+        handleLock.lock()
+        if stopped {
+            handleLock.unlock()
+            rp_session_free(h)
+            throw CancellationError()
+        }
+        handle = h
+        handleLock.unlock()
     }
 
     private static func translate(_ e: rp_event) -> Event? {
@@ -270,6 +285,7 @@ final class ChiakiSession {
     /// callbacks may still fire until this returns.
     func stop() {
         handleLock.lock()
+        stopped = true
         let h = handle
         handle = nil
         handleLock.unlock()

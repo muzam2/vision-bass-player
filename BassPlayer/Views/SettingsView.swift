@@ -66,7 +66,11 @@ struct SettingsView: View {
                     Label("Picture adjustment", systemImage: "slider.horizontal.3")
                 }
             }
-            Toggle("4K upscaling for films and YouTube (MetalFX)", isOn: $picture.upscaleFilms)
+            #if canImport(MetalFX)
+            if #available(visionOS 1.0, tvOS 27.1, *) {
+                Toggle("4K upscaling for films and YouTube (MetalFX)", isOn: $picture.upscaleFilms)
+            }
+            #endif
         } header: {
             Label("Picture", systemImage: "photo.tv")
         } footer: {
@@ -103,7 +107,12 @@ struct SettingsView: View {
             if jellyfin.isSignedIn {
                 Button("Sign out", role: .destructive) { jellyfin.signOut() }
             } else {
-                Button { Task { await jellyfin.signIn(password: jfPassword) } } label: {
+                Button {
+                    Task {
+                        await jellyfin.signIn(password: jfPassword)
+                        if jellyfin.isSignedIn { jfPassword = "" }
+                    }
+                } label: {
                     if jellyfin.isBusy { ProgressView() } else { Text("Sign in") }
                 }
                 .disabled(jellyfin.isBusy || jellyfin.serverURL.isEmpty || jellyfin.username.isEmpty)
@@ -189,6 +198,9 @@ struct SettingsView: View {
                     Text("\(share.kind.label) · \(share.address)\(share.username.isEmpty ? " · guest" : " · \(share.username)")")
                         .font(.caption).foregroundStyle(.secondary)
                 }
+                .contextMenu {
+                    Button("Remove", role: .destructive) { nas.remove(share) }
+                }
             }
             .onDelete { idx in idx.map { nas.shares[$0] }.forEach { nas.remove($0) } }
             Button { showAddShare = true } label: { Label("Add share", systemImage: "plus") }
@@ -203,9 +215,10 @@ struct SettingsView: View {
         Section {
             StatusRow(connected: bassLink.state == .connected,
                       text: bassLink.state == .connected ? (bassLink.peripheralName ?? "Receiver") : bassLink.state.rawValue.capitalized)
-            HStack {
-                Button("Connect") { bassLink.start() }.disabled(bassLink.state != .off)
-                Button("Disconnect") { bassLink.stop() }.disabled(bassLink.state == .off)
+            if bassLink.state == .off {
+                Button("Connect") { bassLink.start() }
+            } else {
+                Button("Disconnect", role: .destructive) { bassLink.stop() }
             }
             Toggle("Mute sub", isOn: $bassLink.muted)
             Picker("Sub level", selection: $bassLink.levelDb) {
@@ -259,6 +272,11 @@ struct SettingsView: View {
             Toggle("Stream log live to computer", isOn: $diagLive)
                 .onChange(of: diagLive, initial: true) { _, on in
                     DiagLog.shared.setLive(url: on ? URL(string: diagUploadURL) : nil)
+                }
+                .onChange(of: diagUploadURL) { _, urlString in
+                    if diagLive {
+                        DiagLog.shared.setLive(url: URL(string: urlString))
+                    }
                 }
             Toggle("Timestamped frame pacing", isOn: $timestampedFrames)
                 .id("framePacing")
@@ -345,8 +363,8 @@ struct AdjustRow: View {
         HStack {
             Text("\(title): \(value) \(unit)")
             Spacer()
-            Button("−10", action: minus)
-            Button("+10", action: plus)
+            Button("−10", action: minus).buttonStyle(.bordered)
+            Button("+10", action: plus).buttonStyle(.bordered)
         }
     }
 }
@@ -355,14 +373,26 @@ struct AdjustRow: View {
 struct SleepTimerRow: View {
     @EnvironmentObject private var library: LibraryStore
     var body: some View {
-        HStack {
-            Text(library.sleepTimerEnd.map { "Sleep timer: \(Int(max(0, $0.timeIntervalSinceNow / 60))) min left" } ?? "Sleep timer")
-            Spacer()
-            if library.sleepTimerEnd != nil {
-                Button("Off") { library.sleepTimerEnd = nil }
+        TimelineView(.periodic(from: .now, by: 30)) { context in
+            if let end = library.sleepTimerEnd, end > context.date {
+                HStack {
+                    let mins = max(1, Int(ceil(end.timeIntervalSince(context.date) / 60)))
+                    Text("Sleep timer: \(mins) min left")
+                    Spacer()
+                    Button("Off") { library.sleepTimerEnd = nil }
+                        .buttonStyle(.bordered)
+                }
             } else {
-                ForEach([30, 60, 90], id: \.self) { m in
-                    Button("\(m)m") { library.sleepTimerEnd = Date().addingTimeInterval(TimeInterval(m * 60)) }
+                Picker("Sleep timer", selection: Binding(
+                    get: { 0 },
+                    set: { mins in
+                        library.sleepTimerEnd = mins > 0 ? Date().addingTimeInterval(TimeInterval(mins * 60)) : nil
+                    }
+                )) {
+                    Text("Off").tag(0)
+                    Text("30 min").tag(30)
+                    Text("60 min").tag(60)
+                    Text("90 min").tag(90)
                 }
             }
         }

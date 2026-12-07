@@ -97,7 +97,7 @@ struct LibraryGridView: View {
                 }
             }
             .overlay(alignment: .bottom) { ErrorBanner(text: library.error(for: source)) }
-            .task(id: source) {
+            .task(id: "\(source.rawValue)-\(library.isSignedIn(source))") {
                 // Series are single cards, so "All" stays tidy.
                 filter = .all
                 guard library.isSignedIn(source) else { return }

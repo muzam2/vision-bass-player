@@ -26,7 +26,7 @@ struct PictureAdjustmentControls: View {
 
     var body: some View {
         PictureSliderRow("Brightness", systemImage: "sun.max", value: $adjust.values.brightness,
-                         range: V.brightnessRange, neutral: 0, step: 0.02, format: "%+.2f")
+                         range: V.brightnessRange, neutral: 0, step: 0.01, format: "%+.2f")
         PictureSliderRow("Contrast", systemImage: "circle.lefthalf.filled", value: $adjust.values.contrast,
                          range: V.contrastRange, neutral: 1, step: 0.05, format: "%.2f")
         PictureSliderRow("Saturation", systemImage: "drop.halffull", value: $adjust.values.saturation,
@@ -64,7 +64,9 @@ struct PictureSliderRow: View {
             Spacer()
             Text(String(format: format, value)).monospacedDigit().foregroundStyle(.secondary)
             Button("−") { value = max(range.lowerBound, (value - step).rounded(to: step)) }
+                .buttonStyle(.bordered)
             Button("+") { value = min(range.upperBound, (value + step).rounded(to: step)) }
+                .buttonStyle(.bordered)
         }
         #else
         VStack(alignment: .leading, spacing: 4) {
@@ -72,7 +74,7 @@ struct PictureSliderRow: View {
                 Label(title, systemImage: systemImage)
                 Spacer()
                 Text(String(format: format, value)).monospacedDigit().foregroundStyle(.secondary)
-                if value != neutral {
+                if abs(value - neutral) > 0.0001 {
                     Button { value = neutral } label: { Image(systemName: "arrow.uturn.backward") }
                         .buttonStyle(.borderless)
                         .help("Reset \(title.lowercased())")

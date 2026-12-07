@@ -21,6 +21,7 @@ struct RemotePlayStreamView: View {
     #endif
     #if os(tvOS)
     @Environment(\.dismiss) private var dismiss
+    @State private var showControls = false
     #endif
 
     var body: some View {
@@ -35,17 +36,49 @@ struct RemotePlayStreamView: View {
         #if os(visionOS)
         .handlesGameControllerEvents(matching: .gamepad)
         .ornament(attachmentAnchor: .scene(.bottom)) { controls.padding(12).glassBackgroundEffect() }
-        .background(WindowSceneProbe { s in if let s { scene = s } })
+        .background(WindowSceneProbe { s in
+            if let s, scene !== s {
+                scene = s
+                rp.registerStreamScene(s.session.persistentIdentifier)
+            }
+        })
         .onReceive(NotificationCenter.default.publisher(for: UIScene.didDisconnectNotification)) { n in
             guard let scene, (n.object as? UIWindowScene) === scene else { return }
-            if !rp.cinemaShowing {
-                DiagLog.log("stream window closed; ending the session", "rp")
+            rp.unregisterStreamScene(scene.session.persistentIdentifier)
+        }
+        #elseif os(tvOS)
+        .overlay(alignment: .bottom) {
+            if showControls {
+                controls
+                    .padding(16)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .padding(.bottom, 40)
+            }
+        }
+        .onPlayPauseCommand { showControls.toggle() }
+        .onExitCommand {
+            if showControls {
+                showControls = false
+            } else {
                 rp.disconnect()
+                dismiss()
+            }
+        }
+        .onDisappear {
+            if rp.state.isActive { rp.disconnect() }
+        }
+        .sheet(isPresented: $showPicture) {
+            NavigationStack {
+                PictureAdjustmentView()
             }
         }
         #else
         .overlay(alignment: .bottom) { controls.padding(.bottom, 40) }
-        .sheet(isPresented: $showPicture) { PictureAdjustmentView() }
+        .sheet(isPresented: $showPicture) {
+            NavigationStack {
+                PictureAdjustmentView()
+            }
+        }
         #endif
         .alert("Console passcode", isPresented: Binding(get: { rp.loginPinRequest != nil }, set: { if !$0 { rp.loginPinRequest = nil } })) {
             SecureField("Passcode", text: $loginPin)

@@ -1,5 +1,8 @@
 import SwiftUI
 import UniformTypeIdentifiers
+#if canImport(UIKit)
+import UIKit
+#endif
 
 /// PlayStation tab: consoles, pairing and stream settings. Streaming itself opens its own
 /// window (visionOS) or covers the screen (tvOS).
@@ -47,11 +50,23 @@ struct RemotePlayView: View {
     private func play(_ c: PSConsole) {
         rp.connect(c)
         #if os(visionOS)
-        openWindow(id: RemotePlayWindow.id)
+        openOrFocusStreamWindow()
         #else
         showStream = true
         #endif
     }
+
+    #if os(visionOS)
+    private func openOrFocusStreamWindow() {
+        if !rp.hasOpenStreamWindow {
+            openWindow(id: RemotePlayWindow.id)
+        } else if let scene = UIApplication.shared.connectedScenes
+            .compactMap({ $0 as? UIWindowScene })
+            .first(where: { rp.openStreamScenes.contains($0.session.persistentIdentifier) }) {
+            UIApplication.shared.requestSceneSessionActivation(scene.session, userActivity: nil, options: nil, errorHandler: nil)
+        }
+    }
+    #endif
 
     // MARK: Sections
 
@@ -67,7 +82,7 @@ struct RemotePlayView: View {
             if rp.state.isActive {
                 Button {
                     #if os(visionOS)
-                    openWindow(id: RemotePlayWindow.id)
+                    openOrFocusStreamWindow()
                     #else
                     showStream = true
                     #endif
@@ -124,7 +139,11 @@ struct RemotePlayView: View {
         } header: {
             Label("Add a console", systemImage: "plus")
         } footer: {
+            #if os(tvOS)
+            Text("The console and the Apple TV must be on the same home network. Remote Play here is local only: no PlayStation Network sign-in.")
+            #else
             Text("The console and the headset must be on the same home network. Remote Play here is local only: no PlayStation Network sign-in.")
+            #endif
         }
     }
 
@@ -141,7 +160,11 @@ struct RemotePlayView: View {
                 Text("Automatic").tag(0)
                 ForEach([10_000, 15_000, 20_000, 30_000, 40_000], id: \.self) { Text("\($0 / 1000) Mbit/s").tag($0) }
             }
-            Toggle("4K upscaling (MetalFX)", isOn: $rp.settings.upscale4K)
+            #if canImport(MetalFX)
+            if #available(visionOS 1.0, tvOS 27.1, *) {
+                Toggle("4K upscaling (MetalFX)", isOn: $rp.settings.upscale4K)
+            }
+            #endif
             Toggle("Adaptive triggers (DualSense)", isOn: $rp.settings.dualSenseEffects)
             Toggle("Motion controls", isOn: $rp.settings.motion)
             Toggle("Touchpad touches (swipes)", isOn: $rp.settings.touchpadTouches)

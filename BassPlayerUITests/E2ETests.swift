@@ -72,7 +72,7 @@ final class E2ETests: XCTestCase {
         let app = launch(screen: "home", extra: ["BASSPLAYER_DEMO": "1"])
         XCTAssertTrue(app.staticTexts["Continue watching"].waitForExistence(timeout: 20))
         attach(app, "home")
-        for tab in ["Jellyfin", "Plex", "YouTube", "NAS", "Settings"] {
+        for tab in ["Jellyfin", "Plex", "Nuvio", "YouTube", "NAS", "PlayStation", "Settings"] {
             let button = app.buttons[tab].firstMatch
             XCTAssertTrue(button.waitForExistence(timeout: 10), "tab \(tab) missing")
             button.tap()
@@ -195,7 +195,9 @@ final class E2ETests: XCTestCase {
         XCTAssertTrue(find.waitForExistence(timeout: 20), "Plex 'Find my servers' button missing (token not accepted?)")
         find.tap()
         attach(app, "plex-discovering")
-        // Series cards open an episode page, so play from the Movies filter.
+        // Series cards open an episode page, so switch to Library and play from the Movies filter.
+        let libraryTab = app.buttons["Library"].firstMatch
+        if libraryTab.waitForExistence(timeout: 30) { libraryTab.tap() }
         let movies = app.buttons["Movies"].firstMatch
         if movies.waitForExistence(timeout: 30) { movies.tap() }
         let card = firstCard(in: app, timeout: 120)

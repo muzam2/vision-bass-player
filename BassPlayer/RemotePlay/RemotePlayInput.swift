@@ -10,16 +10,29 @@ import ChiakiCore
 ///
 /// Input is read in the controller's value-changed handler on a private queue and sent to
 /// chiaki immediately (chiaki batches it onto the network itself).
-final class RemotePlayInput {
+final class RemotePlayInput: @unchecked Sendable {
     private let queue = DispatchQueue(label: "rp.input", qos: .userInteractive)
     private weak var session: ChiakiSession?
     private var controller: GCController?
     private var observers: [NSObjectProtocol] = []
-    var motionEnabled = false
-    var triggerEffectsEnabled = true
+    private var _motionEnabled = false
+    private var _triggerEffectsEnabled = true
+    private var _touchesEnabled = false
+
+    var motionEnabled: Bool {
+        get { queue.sync { _motionEnabled } }
+        set { queue.async { [weak self] in self?._motionEnabled = newValue } }
+    }
+    var triggerEffectsEnabled: Bool {
+        get { queue.sync { _triggerEffectsEnabled } }
+        set { queue.async { [weak self] in self?._triggerEffectsEnabled = newValue } }
+    }
     /// Forward finger positions on the touchpad. Off: only the touchpad click reaches the console
     /// (a resting thumb made games react on the owner's PS5).
-    var touchesEnabled = false
+    var touchesEnabled: Bool {
+        get { queue.sync { _touchesEnabled } }
+        set { queue.async { [weak self] in self?._touchesEnabled = newValue } }
+    }
 
     // Touchpad bookkeeping (chiaki wants a 7-bit id per finger, new id per touch).
     private var nextTouchID: Int8 = 0
@@ -28,35 +41,58 @@ final class RemotePlayInput {
     private var rumble: Rumble?
 
     /// Name of the controller in use, for the UI.
-    private(set) var controllerName: String?
-    var onControllerChange: ((String?) -> Void)?
+    private var _controllerName: String?
+    var controllerName: String? { queue.sync { _controllerName } }
+    private var _onControllerChange: ((String?) -> Void)?
+    var onControllerChange: ((String?) -> Void)? {
+        get { queue.sync { _onControllerChange } }
+        set { queue.async { [weak self] in self?._onControllerChange = newValue } }
+    }
 
     init() {}
 
+    deinit {
+        observers.forEach { NotificationCenter.default.removeObserver($0) }
+    }
+
     func start(session: ChiakiSession) {
-        self.session = session
-        let nc = NotificationCenter.default
-        observers.append(nc.addObserver(forName: .GCControllerDidConnect, object: nil, queue: .main) { [weak self] _ in self?.pickController() })
-        observers.append(nc.addObserver(forName: .GCControllerDidDisconnect, object: nil, queue: .main) { [weak self] _ in self?.pickController() })
-        observers.append(nc.addObserver(forName: .GCControllerDidBecomeCurrent, object: nil, queue: .main) { [weak self] _ in self?.pickController() })
-        pickController()
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.observers.forEach { NotificationCenter.default.removeObserver($0) }
+            self.observers = []
+            self.session = session
+            let nc = NotificationCenter.default
+            self.observers.append(nc.addObserver(forName: .GCControllerDidConnect, object: nil, queue: nil) { [weak self] _ in
+                self?.queue.async { self?.pickControllerOnQueue() }
+            })
+            self.observers.append(nc.addObserver(forName: .GCControllerDidDisconnect, object: nil, queue: nil) { [weak self] _ in
+                self?.queue.async { self?.pickControllerOnQueue() }
+            })
+            self.observers.append(nc.addObserver(forName: .GCControllerDidBecomeCurrent, object: nil, queue: nil) { [weak self] _ in
+                self?.queue.async { self?.pickControllerOnQueue() }
+            })
+            self.pickControllerOnQueue()
+        }
     }
 
     func stop() {
-        observers.forEach { NotificationCenter.default.removeObserver($0) }
-        observers = []
-        detach()
-        session = nil
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.observers.forEach { NotificationCenter.default.removeObserver($0) }
+            self.observers = []
+            self.detachOnQueue()
+            self.session = nil
+        }
     }
 
-    private func pickController() {
+    private func pickControllerOnQueue() {
         let candidate = GCController.current?.extendedGamepad != nil ? GCController.current
             : GCController.controllers().first { $0.extendedGamepad != nil }
         guard candidate !== controller else { return }
-        detach()
+        detachOnQueue()
         guard let c = candidate, let pad = c.extendedGamepad else {
-            controllerName = nil
-            onControllerChange?(nil)
+            _controllerName = nil
+            _onControllerChange?(nil)
             DiagLog.log("no game controller connected", "rp")
             return
         }
@@ -67,24 +103,26 @@ final class RemotePlayInput {
             button?.preferredSystemGestureState = .disabled
         }
         pad.valueChangedHandler = { [weak self] pad, _ in self?.send(pad) }
-        if motionEnabled, let motion = c.motion {
+        if _motionEnabled, let motion = c.motion {
             if motion.sensorsRequireManualActivation { motion.sensorsActive = true }
             motion.valueChangedHandler = { [weak self] _ in
                 guard let self, let pad = self.controller?.extendedGamepad else { return }
                 self.send(pad)
             }
         }
-        rumble = Rumble(controller: c)
-        controllerName = c.vendorName ?? "Controller"
-        onControllerChange?(controllerName)
-        DiagLog.log("controller: \(controllerName ?? "?")\(pad is GCDualSenseGamepad ? " (DualSense)" : "")\(c.motion != nil ? ", motion" : "")\(c.haptics != nil ? ", haptics" : "")", "rp")
-        queue.async { [weak self] in self?.send(pad) }
+        rumble = Rumble(controller: c, queue: queue)
+        let name = c.vendorName ?? "Controller"
+        _controllerName = name
+        _onControllerChange?(name)
+        DiagLog.log("controller: \(name)\(pad is GCDualSenseGamepad ? " (DualSense)" : "")\(c.motion != nil ? ", motion" : "")\(c.haptics != nil ? ", haptics" : "")", "rp")
+        send(pad)
     }
 
-    private func detach() {
+    private func detachOnQueue() {
         if let c = controller {
             c.extendedGamepad?.valueChangedHandler = nil
             c.motion?.valueChangedHandler = nil
+            c.motion?.sensorsActive = false
             if let ds = c.extendedGamepad as? GCDualSenseGamepad {
                 ds.leftTrigger.setModeOff()
                 ds.rightTrigger.setModeOff()
@@ -93,6 +131,7 @@ final class RemotePlayInput {
         rumble?.stop()
         rumble = nil
         controller = nil
+        touchIDs = [-1, -1]
     }
 
     // MARK: - Controller → console
@@ -131,7 +170,7 @@ final class RemotePlayInput {
             let primary = touch(0, ds.touchpadPrimary)
             let secondary = touch(1, ds.touchpadSecondary)
             logTouchpad(click: ds.touchpadButton, primary: primary)
-            if touchesEnabled {
+            if _touchesEnabled {
                 s.touches.0 = primary
                 s.touches.1 = secondary
             }
@@ -139,7 +178,7 @@ final class RemotePlayInput {
         s.buttons = b
 
         s.orient_w = 1
-        if motionEnabled, let m = controller?.motion {
+        if _motionEnabled, let m = controller?.motion {
             // GameController: rad/s and g, device frame. chiaki expects the DualSense's own frame,
             // which for a controller held normally matches these axes.
             s.gyro_x = Float(m.rotationRate.x)
@@ -231,9 +270,9 @@ final class RemotePlayInput {
     /// DualSense adaptive trigger effect (type byte + 10 parameter bytes, as the console sends
     /// them to a real DualSense) translated to the closest GameController mode.
     func triggerEffects(leftType: UInt8, left: [UInt8], rightType: UInt8, right: [UInt8]) {
-        guard triggerEffectsEnabled else { return }
         queue.async { [weak self] in
-            guard let ds = self?.controller?.extendedGamepad as? GCDualSenseGamepad else { return }
+            guard let self, self._triggerEffectsEnabled,
+                  let ds = self.controller?.extendedGamepad as? GCDualSenseGamepad else { return }
             Self.apply(type: leftType, params: left, to: ds.leftTrigger)
             Self.apply(type: rightType, params: right, to: ds.rightTrigger)
         }
@@ -270,48 +309,83 @@ final class RemotePlayInput {
     }
 
     /// Two continuous haptic players (left handle = low-frequency motor, right = high) whose
-    /// intensity follows the console's rumble values.
-    private final class Rumble {
-        private var engines: [CHHapticEngine] = []
-        private var players: [CHHapticAdvancedPatternPlayer] = []
+    /// intensity follows the console's rumble values. All mutations run on `queue`.
+    private final class Rumble: @unchecked Sendable {
+        private let queue: DispatchQueue
+        private var leftEngine: CHHapticEngine?
+        private var rightEngine: CHHapticEngine?
+        private var leftPlayer: CHHapticAdvancedPatternPlayer?
+        private var rightPlayer: CHHapticAdvancedPatternPlayer?
+        private var stopped = false
 
-        init?(controller: GCController) {
+        init?(controller: GCController, queue: DispatchQueue) {
             guard let haptics = controller.haptics else { return nil }
-            for (locality, sharpness) in [(GCHapticsLocality.leftHandle, Float(0.2)), (GCHapticsLocality.rightHandle, Float(0.8))] {
-                guard let engine = haptics.createEngine(withLocality: locality) else { continue }
-                do {
-                    try engine.start()
-                    let event = CHHapticEvent(eventType: .hapticContinuous, parameters: [
-                        CHHapticEventParameter(parameterID: .hapticIntensity, value: 1),
-                        CHHapticEventParameter(parameterID: .hapticSharpness, value: sharpness),
-                    ], relativeTime: 0, duration: 3600)
-                    let pattern = try CHHapticPattern(events: [event], parameters: [])
-                    let player = try engine.makeAdvancedPlayer(with: pattern)
-                    player.loopEnabled = true
-                    try player.sendParameters([CHHapticDynamicParameter(parameterID: .hapticIntensityControl, value: 0, relativeTime: 0)], atTime: CHHapticTimeImmediate)
-                    try player.start(atTime: CHHapticTimeImmediate)
-                    engines.append(engine)
-                    players.append(player)
-                } catch {
-                    DiagLog.log("rumble unavailable on \(locality.rawValue): \(error.localizedDescription)", "rp")
+            self.queue = queue
+            setupHandle(haptics: haptics, locality: .leftHandle, sharpness: 0.2, isLeft: true)
+            setupHandle(haptics: haptics, locality: .rightHandle, sharpness: 0.8, isLeft: false)
+            if leftPlayer == nil && rightPlayer == nil { return nil }
+        }
+
+        private func setupHandle(haptics: GCDeviceHaptics, locality: GCHapticsLocality, sharpness: Float, isLeft: Bool) {
+            guard let engine = haptics.createEngine(withLocality: locality) else { return }
+            engine.resetHandler = { [weak self] in
+                self?.queue.async { [weak self] in
+                    self?.restartHandle(isLeft: isLeft, sharpness: sharpness)
                 }
             }
-            if players.isEmpty { return nil }
+            if isLeft { leftEngine = engine } else { rightEngine = engine }
+            startEngine(engine, isLeft: isLeft, sharpness: sharpness, label: locality.rawValue)
+        }
+
+        private func restartHandle(isLeft: Bool, sharpness: Float) {
+            guard !stopped, let engine = isLeft ? leftEngine : rightEngine else { return }
+            startEngine(engine, isLeft: isLeft, sharpness: sharpness, label: isLeft ? "leftHandle" : "rightHandle")
+        }
+
+        private func startEngine(_ engine: CHHapticEngine, isLeft: Bool, sharpness: Float, label: String) {
+            do {
+                try engine.start()
+                let event = CHHapticEvent(eventType: .hapticContinuous, parameters: [
+                    CHHapticEventParameter(parameterID: .hapticIntensity, value: 1),
+                    CHHapticEventParameter(parameterID: .hapticSharpness, value: sharpness),
+                ], relativeTime: 0, duration: 3600)
+                let pattern = try CHHapticPattern(events: [event], parameters: [])
+                let player = try engine.makeAdvancedPlayer(with: pattern)
+                player.loopEnabled = true
+                try player.sendParameters([CHHapticDynamicParameter(parameterID: .hapticIntensityControl, value: 0, relativeTime: 0)], atTime: CHHapticTimeImmediate)
+                try player.start(atTime: CHHapticTimeImmediate)
+                if isLeft { leftPlayer = player } else { rightPlayer = player }
+            } catch {
+                if isLeft { leftPlayer = nil } else { rightPlayer = nil }
+                DiagLog.log("rumble unavailable on \(label): \(error.localizedDescription)", "rp")
+            }
         }
 
         func set(low: Float, high: Float) {
-            let values = [low, high]
-            for (i, p) in players.enumerated() where i < values.count {
-                try? p.sendParameters([CHHapticDynamicParameter(parameterID: .hapticIntensityControl, value: values[i], relativeTime: 0)],
-                                      atTime: CHHapticTimeImmediate)
+            if let leftPlayer {
+                try? leftPlayer.sendParameters(
+                    [CHHapticDynamicParameter(parameterID: .hapticIntensityControl, value: low, relativeTime: 0)],
+                    atTime: CHHapticTimeImmediate)
+            }
+            if let rightPlayer {
+                try? rightPlayer.sendParameters(
+                    [CHHapticDynamicParameter(parameterID: .hapticIntensityControl, value: high, relativeTime: 0)],
+                    atTime: CHHapticTimeImmediate)
             }
         }
 
         func stop() {
-            players.forEach { try? $0.stop(atTime: CHHapticTimeImmediate) }
-            engines.forEach { $0.stop() }
-            players = []
-            engines = []
+            stopped = true
+            leftEngine?.resetHandler = nil
+            rightEngine?.resetHandler = nil
+            try? leftPlayer?.stop(atTime: CHHapticTimeImmediate)
+            try? rightPlayer?.stop(atTime: CHHapticTimeImmediate)
+            leftEngine?.stop()
+            rightEngine?.stop()
+            leftPlayer = nil
+            rightPlayer = nil
+            leftEngine = nil
+            rightEngine = nil
         }
     }
 }

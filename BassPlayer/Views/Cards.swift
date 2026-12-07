@@ -122,7 +122,12 @@ struct Artwork: View {
     }
 
     private var placeholder: some View {
-        let hue = Double(abs(title.hashValue) % 360) / 360
+        var hash: UInt64 = 14_695_981_039_346_656_037
+        for b in title.utf8 {
+            hash ^= UInt64(b)
+            hash &*= 1_099_511_628_211
+        }
+        let hue = Double(hash % 360) / 360
         return LinearGradient(colors: [Color(hue: hue, saturation: 0.45, brightness: 0.55),
                                        Color(hue: hue, saturation: 0.6, brightness: 0.25)],
                               startPoint: .topLeading, endPoint: .bottomTrailing)

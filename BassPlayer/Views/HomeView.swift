@@ -28,7 +28,7 @@ struct HomeView: View {
                     }
                     sources
                     SubStatusCard()
-                    if library.recents.isEmpty && connectedSources.count <= 1 {
+                    if library.recents.isEmpty && !library.isSignedIn(.jellyfin) && !library.isSignedIn(.plex) && library.nas.shares.isEmpty {
                         gettingStarted
                     }
                 }

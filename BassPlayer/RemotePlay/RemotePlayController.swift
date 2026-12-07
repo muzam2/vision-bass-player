@@ -38,6 +38,10 @@ final class RemotePlayController: ObservableObject {
 
     struct LoginPinRequest: Identifiable { let id = UUID(); let incorrect: Bool }
 
+    #if os(visionOS)
+    @Published private(set) var openStreamScenes: Set<String> = []
+    var hasOpenStreamWindow: Bool { !openStreamScenes.isEmpty }
+    #endif
     private var session: ChiakiSession?
     private var decoder: RemotePlayVideoDecoder?
     private var audio: RemotePlayAudio?
@@ -91,6 +95,10 @@ final class RemotePlayController: ObservableObject {
     }
 
     func remove(_ console: PSConsole) {
+        if activeConsole?.id == console.id {
+            disconnect()
+            activeConsole = nil
+        }
         consoles.removeAll { $0.id == console.id }
         hostStates[console.id] = nil
         persist()
@@ -113,8 +121,9 @@ final class RemotePlayController: ObservableObject {
                 let r = Chiaki.probe(host: host)
                 await MainActor.run {
                     self.probing.remove(c.id)
+                    guard var updated = self.console(c.id) else { return }
                     self.hostStates[c.id] = r?.state
-                    if let r, var updated = self.console(c.id) {
+                    if let r {
                         var changed = false
                         if r.isPS5 != updated.isPS5 { updated.isPS5 = r.isPS5; changed = true }
                         if let n = r.name, updated.nickname == nil, updated.name != n { updated.name = n; changed = true }
@@ -138,26 +147,24 @@ final class RemotePlayController: ObservableObject {
         }
         DiagLog.log("pairing with \(console.host) (\(console.isPS5 ? "PS5" : "PS4"))", "rp")
         let result: ChiakiRegistration.Result = try await withCheckedThrowingContinuation { cont in
-            let once = OnceBox()
-            var registration: ChiakiRegistration?
-            registration = ChiakiRegistration(host: console.host, isPS5: console.isPS5, accountID: accountID, pin: pinValue) { r in
-                guard once.take() else { return }
-                cont.resume(with: r)
-                // Free on a background queue (rp_regist_free joins the finished thread).
-                let keep = registration
-                registration = nil
-                DispatchQueue.global().async { keep?.cancel() }
+            let box = PairingBox()
+            let reg = ChiakiRegistration(host: console.host, isPS5: console.isPS5, accountID: accountID, pin: pinValue) { r in
+                box.finish { cont.resume(with: r) }
             }
-            if registration == nil, once.take() {
-                cont.resume(throwing: PayloadPairing.Failure(errorDescription: "Couldn't start pairing (is the address right?)"))
+            guard let reg else {
+                box.finish {
+                    cont.resume(throwing: PayloadPairing.Failure(errorDescription: "Couldn't start pairing (is the address right?)"))
+                }
+                return
             }
             // Safety net: the console answers within seconds or not at all.
-            let keepAlive = registration
-            DispatchQueue.global().asyncAfter(deadline: .now() + 30) {
-                if once.take() {
+            let timeout = DispatchWorkItem {
+                box.finish {
                     cont.resume(throwing: PayloadPairing.Failure(errorDescription: "The console didn't answer the pairing request"))
-                    keepAlive?.cancel()
                 }
+            }
+            if box.set(registration: reg, timeout: timeout) {
+                DispatchQueue.global().asyncAfter(deadline: .now() + 30, execute: timeout)
             }
         }
         var c = self.console(console.id) ?? console
@@ -178,6 +185,8 @@ final class RemotePlayController: ObservableObject {
     func connect(_ console: PSConsole) {
         guard !state.isActive else { return }
         guard console.isPaired else { state = .failed("Pair this console first"); return }
+        cinemaShowing = false
+        frameSink.setCinema(false)
         activeConsole = console
         stats.reset()
         state = .waking   // shown at once by the stream window that opens next
@@ -238,8 +247,11 @@ final class RemotePlayController: ObservableObject {
         session.onVideo = { buf, lost, recovered in decoder.decode(buf, framesLost: lost, recovered: recovered) }
         session.onAudioFormat = { ch, rate in audio.configure(channels: ch, sampleRate: rate) }
         session.onAudio = { pcm, frames in audio.push(pcm, frames: frames) }
-        session.onEvent = { [weak self] e in
-            Task { @MainActor in self?.handle(e) }
+        session.onEvent = { [weak self, weak session] e in
+            Task { @MainActor in
+                guard let self, let session, self.session === session else { return }
+                self.handle(e)
+            }
         }
         self.decoder = decoder
         self.audio = audio
@@ -252,10 +264,27 @@ final class RemotePlayController: ObservableObject {
         do {
             try await Task.detached { try session.start(config) }.value
         } catch {
-            teardown()
-            state = .failed(error.localizedDescription)
+            if Task.isCancelled || error is CancellationError {
+                if self.session === session {
+                    teardown()
+                    state = .idle
+                }
+                return
+            }
+            if self.session === session {
+                teardown()
+                state = .failed(error.localizedDescription)
+            }
             return
         }
+        if Task.isCancelled {
+            if self.session === session {
+                teardown()
+                state = .idle
+            }
+            return
+        }
+        guard self.session === session else { return }
         input.start(session: session)
         if let link = BassLinkHolder.shared, link.state == .off { link.start() }
         startStatsTimer()
@@ -292,6 +321,8 @@ final class RemotePlayController: ObservableObject {
     func disconnect() {
         connectTask?.cancel()
         connectTask = nil
+        cinemaShowing = false
+        frameSink.setCinema(false)
         teardown()
         state = .idle
     }
@@ -347,25 +378,77 @@ final class RemotePlayController: ObservableObject {
         let s = decoder.stats
         let fps = s.decoded - lastDecoded
         lastDecoded = s.decoded
-        self.stats.update(fps: fps, stats: s, audioMs: self.audio?.bufferedMs ?? 0,
-                          underruns: self.audio?.underruns ?? 0, codec: decoder.codec.rawValue)
+        let audioStats = self.audio?.statsSnapshot() ?? (bufferedMs: 0, underruns: 0, trims: 0)
+        self.stats.update(fps: fps, stats: s, audioMs: Double(audioStats.bufferedMs),
+                          underruns: audioStats.underruns, codec: s.codec.rawValue)
         if Date().timeIntervalSince(lastStatsLog) >= 10 {
             lastStatsLog = Date()
-            DiagLog.log("stream: \(s.width)x\(s.height) \(decoder.codec.rawValue)\(s.hdr ? " HDR" : "") \(fps) fps · decoded \(s.decoded) failed \(s.failed) lost \(s.lost) · audio \(Int(self.audio?.bufferedMs ?? 0)) ms, \(self.audio?.underruns ?? 0) underruns, \(self.audio?.trims ?? 0) trims · cinema \(self.frameSink.cinemaFrames)", "rp")
+            DiagLog.log("stream: \(s.width)x\(s.height) \(s.codec.rawValue)\(s.hdr ? " HDR" : "") \(fps) fps · decoded \(s.decoded) failed \(s.failed) lost \(s.lost) · audio \(audioStats.bufferedMs) ms, \(audioStats.underruns) underruns, \(audioStats.trims) trims · cinema \(self.frameSink.cinemaFrames)", "rp")
         }
     }
 
     // MARK: - Cinema
 
     #if os(visionOS)
+    func registerStreamScene(_ id: String) {
+        openStreamScenes.insert(id)
+    }
+
+    func unregisterStreamScene(_ id: String) {
+        openStreamScenes.remove(id)
+        if openStreamScenes.isEmpty, !cinemaShowing {
+            DiagLog.log("stream window closed; ending the session", "rp")
+            disconnect()
+        }
+    }
+
     /// The cinema closed while a stream is running: bring the stream window back.
     func noteCinemaClosed(openWindow: OpenWindowAction) {
         guard cinemaShowing else { return }
         cinemaShowing = false
         frameSink.setCinema(false)
-        if state.isActive { openWindow(id: RemotePlayWindow.id) }
+        if state.isActive, !hasOpenStreamWindow { openWindow(id: RemotePlayWindow.id) }
     }
     #endif
+}
+
+/// Thread-safe one-shot coordinator for a `ChiakiRegistration` and its timeout work item.
+private final class PairingBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private let once = OnceBox()
+    private var registration: ChiakiRegistration?
+    private var timeoutWork: DispatchWorkItem?
+    private var finished = false
+
+    func set(registration: ChiakiRegistration, timeout: DispatchWorkItem) -> Bool {
+        lock.lock()
+        if finished {
+            lock.unlock()
+            timeout.cancel()
+            DispatchQueue.global().async { registration.cancel() }
+            return false
+        }
+        self.registration = registration
+        self.timeoutWork = timeout
+        lock.unlock()
+        return true
+    }
+
+    func finish(_ body: () -> Void) {
+        guard once.take() else { return }
+        lock.lock()
+        finished = true
+        let reg = registration
+        registration = nil
+        let work = timeoutWork
+        timeoutWork = nil
+        lock.unlock()
+        work?.cancel()
+        body()
+        if let reg {
+            DispatchQueue.global().async { reg.cancel() }
+        }
+    }
 }
 
 /// One-shot flag for continuations that several callbacks race to resume.
@@ -432,6 +515,8 @@ final class RemotePlayFrameSink: @unchecked Sendable {
         lock.lock()
         let l = layer
         pendingCinema = nil
+        format = nil
+        formatKey = ""
         lock.unlock()
         DispatchQueue.main.async { l?.sampleBufferRenderer.flush(removingDisplayedImage: true, completionHandler: nil) }
     }
@@ -470,14 +555,20 @@ final class RemotePlayFrameSink: @unchecked Sendable {
     }
 
     private func makeSample(_ pb: CVPixelBuffer, time: CMTime) -> CMSampleBuffer? {
-        let key = "\(CVPixelBufferGetWidth(pb))x\(CVPixelBufferGetHeight(pb))-\(CVPixelBufferGetPixelFormatType(pb))"
+        let transfer = CVBufferCopyAttachment(pb, kCVImageBufferTransferFunctionKey, nil)?.takeRetainedValue() as? String ?? ""
+        let primaries = CVBufferCopyAttachment(pb, kCVImageBufferColorPrimariesKey, nil)?.takeRetainedValue() as? String ?? ""
+        let key = "\(CVPixelBufferGetWidth(pb))x\(CVPixelBufferGetHeight(pb))-\(CVPixelBufferGetPixelFormatType(pb))-\(primaries)-\(transfer)"
+        let desc: CMVideoFormatDescription?
+        lock.lock()
         if format == nil || key != formatKey {
             format = try? CMVideoFormatDescription(imageBuffer: pb)
             formatKey = key
         }
-        guard let format else { return nil }
+        desc = format
+        lock.unlock()
+        guard let desc else { return nil }
         let timing = CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: time, decodeTimeStamp: .invalid)
-        guard let sample = try? CMSampleBuffer(imageBuffer: pb, formatDescription: format, sampleTiming: timing) else { return nil }
+        guard let sample = try? CMSampleBuffer(imageBuffer: pb, formatDescription: desc, sampleTiming: timing) else { return nil }
         sample.sampleAttachments[0][.displayImmediately] = true
         return sample
     }

@@ -152,6 +152,8 @@ void rp_regist_free(rp_regist *r)
 
 int rp_wakeup(const char *host, bool ps5, const char regist_key[RP_REGIST_KEY_SIZE])
 {
+	if(!host || !regist_key)
+		return (int)CHIAKI_ERR_INVALID_DATA;
 	char key[RP_REGIST_KEY_SIZE + 1];
 	memcpy(key, regist_key, RP_REGIST_KEY_SIZE);
 	key[RP_REGIST_KEY_SIZE] = '\0';
@@ -197,19 +199,39 @@ int rp_probe(const char *host, int timeout_ms, int *state, char *name_out, size_
 {
 	if(state) *state = 0;
 	if(name_out && name_size) name_out[0] = '\0';
+	if(!host)
+		return (int)CHIAKI_ERR_INVALID_DATA;
+	timeout_ms = timeout_ms < 0 ? 0 : timeout_ms;
 
 	struct addrinfo hints, *res = NULL;
 	memset(&hints, 0, sizeof(hints));
-	hints.ai_family = AF_INET;
+	hints.ai_family = AF_UNSPEC;
 	hints.ai_socktype = SOCK_DGRAM;
 	if(getaddrinfo(host, NULL, &hints, &res) != 0 || !res)
 		return (int)CHIAKI_ERR_PARSE_ADDR;
-	struct sockaddr_in addr;
-	memcpy(&addr, res->ai_addr, sizeof(addr));
+	struct addrinfo *chosen = NULL;
+	for(struct addrinfo *it = res; it; it = it->ai_next)
+	{
+		if(it->ai_family == AF_INET || it->ai_family == AF_INET6)
+		{
+			chosen = it;
+			break;
+		}
+	}
+	if(!chosen || chosen->ai_addrlen > sizeof(struct sockaddr_storage))
+	{
+		freeaddrinfo(res);
+		return (int)CHIAKI_ERR_PARSE_ADDR;
+	}
+	struct sockaddr_storage addr;
+	memset(&addr, 0, sizeof(addr));
+	memcpy(&addr, chosen->ai_addr, chosen->ai_addrlen);
+	size_t addr_len = (size_t)chosen->ai_addrlen;
+	sa_family_t family = (sa_family_t)chosen->ai_family;
 	freeaddrinfo(res);
 
 	ChiakiDiscovery discovery;
-	ChiakiErrorCode err = chiaki_discovery_init(&discovery, &g_log, AF_INET);
+	ChiakiErrorCode err = chiaki_discovery_init(&discovery, &g_log, family);
 	if(err != CHIAKI_ERR_SUCCESS)
 		return (int)err;
 
@@ -233,11 +255,17 @@ int rp_probe(const char *host, int timeout_ms, int *state, char *name_out, size_
 	memset(&packet, 0, sizeof(packet));
 	packet.cmd = CHIAKI_DISCOVERY_CMD_SRCH;
 	packet.protocol_version = CHIAKI_DISCOVERY_PROTOCOL_VERSION_PS5;
-	addr.sin_port = htons(CHIAKI_DISCOVERY_PORT_PS5);
-	chiaki_discovery_send(&discovery, &packet, (struct sockaddr *)&addr, sizeof(addr));
+	if(family == AF_INET)
+		((struct sockaddr_in *)&addr)->sin_port = htons(CHIAKI_DISCOVERY_PORT_PS5);
+	else
+		((struct sockaddr_in6 *)&addr)->sin6_port = htons(CHIAKI_DISCOVERY_PORT_PS5);
+	chiaki_discovery_send(&discovery, &packet, (struct sockaddr *)&addr, addr_len);
 	packet.protocol_version = CHIAKI_DISCOVERY_PROTOCOL_VERSION_PS4;
-	addr.sin_port = htons(CHIAKI_DISCOVERY_PORT_PS4);
-	chiaki_discovery_send(&discovery, &packet, (struct sockaddr *)&addr, sizeof(addr));
+	if(family == AF_INET)
+		((struct sockaddr_in *)&addr)->sin_port = htons(CHIAKI_DISCOVERY_PORT_PS4);
+	else
+		((struct sockaddr_in6 *)&addr)->sin6_port = htons(CHIAKI_DISCOVERY_PORT_PS4);
+	chiaki_discovery_send(&discovery, &packet, (struct sockaddr *)&addr, addr_len);
 
 	struct timeval now;
 	gettimeofday(&now, NULL);
@@ -276,7 +304,6 @@ struct rp_session {
 	char host[256];
 	ChiakiControllerState controller;
 	pthread_mutex_t controller_lock;
-	char quit_text[384];
 	bool started;
 };
 
@@ -315,6 +342,7 @@ static void session_event_cb(ChiakiEvent *event, void *user)
 	if(!s->cb.event)
 		return;
 	rp_event e;
+	char quit_text[384];
 	memset(&e, 0, sizeof(e));
 	switch(event->type)
 	{
@@ -329,11 +357,11 @@ static void session_event_cb(ChiakiEvent *event, void *user)
 			e.type = RP_EVENT_QUIT;
 			e.quit_reason = (int)event->quit.reason;
 			e.quit_is_error = chiaki_quit_reason_is_error(event->quit.reason);
-			snprintf(s->quit_text, sizeof(s->quit_text), "%s%s%s",
+			snprintf(quit_text, sizeof(quit_text), "%s%s%s",
 				chiaki_quit_reason_string(event->quit.reason),
 				event->quit.reason_str ? ": " : "",
 				event->quit.reason_str ? event->quit.reason_str : "");
-			e.quit_text = s->quit_text;
+			e.quit_text = quit_text;
 			break;
 		case CHIAKI_EVENT_RUMBLE:
 			e.type = RP_EVENT_RUMBLE;
