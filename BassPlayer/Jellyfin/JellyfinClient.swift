@@ -394,8 +394,8 @@ final class JellyfinClient: ObservableObject, MediaServerClient {
 
     @discardableResult
     func setWatched(itemId: String, watched: Bool) async -> Bool {
-        guard isSignedIn, !demoMode, let userId else { return false }
-        guard let req = try? request("Users/\(userId)/PlayedItems/\(itemId)", method: watched ? "POST" : "DELETE") else { return false }
+        guard isSignedIn, !demoMode, !storedUserId.isEmpty else { return false }
+        guard let req = try? request("Users/\(storedUserId)/PlayedItems/\(itemId)", method: watched ? "POST" : "DELETE") else { return false }
         do {
             let (_, resp) = try await URLSession.shared.data(for: req)
             if let http = resp as? HTTPURLResponse {
@@ -414,12 +414,12 @@ final class JellyfinClient: ObservableObject, MediaServerClient {
     // MARK: - Rich details & intro/credits markers
 
     func details(for item: MediaItem) async -> MediaDetails? {
-        guard isSignedIn, !demoMode, let userId, let base = baseURL, item.source == .jellyfin else { return nil }
+        guard isSignedIn, !demoMode, !storedUserId.isEmpty, let base = baseURL, item.source == .jellyfin else { return nil }
         let itemId = String(item.id.dropFirst("jellyfin:".count))
         guard !itemId.isEmpty else { return nil }
         async let fetchedMarkers = markers(for: item)
         do {
-            let req = try request("Users/\(userId)/Items/\(itemId)")
+            let req = try request("Users/\(storedUserId)/Items/\(itemId)")
             let jf = try await send(req, as: JellyfinItem.self)
             let refreshed = mediaItem(from: jf) ?? item
             let streams = jf.MediaSources?.first?.MediaStreams ?? []
@@ -439,14 +439,27 @@ final class JellyfinClient: ObservableObject, MediaServerClient {
                 return parts.isEmpty ? "Subtitle" : parts.joined(separator: " · ")
             }
             let people = jf.People ?? []
-            let directors = people.filter { $0.Type == "Director" }.compactMap(\.Name)
-            let writers = people.filter { $0.Type == "Writer" }.compactMap(\.Name)
-            let cast: [MediaDetails.CastMember] = people.filter { $0.Type == "Actor" || $0.Type == "GuestStar" }.prefix(16).enumerated().map { idx, p in
-                let thumb: URL? = p.Id.flatMap { pid in
-                    guard p.PrimaryImageTag != nil else { return nil }
-                    return makeURL(base: base, path: "Items/\(pid)/Images/Primary", query: [.init(name: "maxHeight", value: "240"), .init(name: "quality", value: "85")])
+            var directors: [String] = []
+            var writers: [String] = []
+            var cast: [MediaDetails.CastMember] = []
+            for p in people {
+                guard let name = p.Name, !name.isEmpty else { continue }
+                switch p.Type {
+                case "Director":
+                    directors.append(name)
+                case "Writer":
+                    writers.append(name)
+                case "Actor", "GuestStar":
+                    guard cast.count < 16 else { continue }
+                    var thumb: URL?
+                    if let pid = p.Id, p.PrimaryImageTag != nil {
+                        thumb = makeURL(base: base, path: "Items/\(pid)/Images/Primary", query: [.init(name: "maxHeight", value: "240"), .init(name: "quality", value: "85")])
+                    }
+                    let cid = p.Id ?? "\(cast.count)-\(name)"
+                    cast.append(MediaDetails.CastMember(id: cid, name: name, role: p.Role, thumbURL: thumb))
+                default:
+                    break
                 }
-                return MediaDetails.CastMember(id: p.Id ?? "\(idx)-\(p.Name ?? "")", name: p.Name ?? "", role: p.Role, thumbURL: thumb)
             }
             let backdrop: URL?
             if jf.Type == "Episode", let sid = jf.SeriesId {
