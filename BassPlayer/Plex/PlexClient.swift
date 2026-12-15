@@ -44,6 +44,9 @@ final class PlexClient: ObservableObject, MediaServerClient {
     private var connectGeneration = 0
     /// Movie and TV sections of the connected server (cached by the library load).
     private var sections: [PlexDirectory] = []
+    /// Cached intro/credits markers per ratingKey.
+    private var markersCache: [String: [MediaMarker]] = [:]
+    private let playbackSessionId = UUID().uuidString
 
     // PIN flow state.
     @Published private(set) var pinCode: String?
@@ -195,6 +198,7 @@ final class PlexClient: ObservableObject, MediaServerClient {
         shelves = []
         sections = []
         episodesByShow = [:]
+        markersCache = [:]
         isBusy = false
         isLoadingShelves = false
         isAwaitingPin = false
@@ -479,22 +483,158 @@ final class PlexClient: ObservableObject, MediaServerClient {
         return mi
     }
 
-    // MARK: - Playback reporting (On Deck / resume on the server)
+    // MARK: - Playback reporting (On Deck / resume / scrobble on the server)
 
     func reportPlayback(ratingKey: String, positionSeconds: Double, durationSeconds: Double, state: PlaybackReportState) async {
         guard isSignedIn, !demoMode, positionSeconds.isFinite, let base = URL(string: serverURL),
-              var comps = URLComponents(url: base.appendingPathComponent(":/timeline"), resolvingAgainstBaseURL: false) else { return }
+              var comps = URLComponents(url: base, resolvingAgainstBaseURL: false) else { return }
+        comps.path = "/:/timeline"
         let posMs = Int(max(0, positionSeconds) * 1000)
         let durMs = durationSeconds.isFinite ? Int(max(0, durationSeconds) * 1000) : 0
         comps.queryItems = [
+            .init(name: "identifier", value: "com.plexapp.plugins.library"),
             .init(name: "ratingKey", value: ratingKey),
             .init(name: "key", value: "/library/metadata/\(ratingKey)"),
             .init(name: "state", value: state == .stopped ? "stopped" : "playing"),
             .init(name: "time", value: "\(posMs)"),
             .init(name: "duration", value: "\(durMs)"),
         ]
-        guard let url = comps.url else { return }
-        _ = try? await URLSession.shared.data(for: request(url))
+        if let url = comps.url {
+            var req = request(url)
+            req.setValue(playbackSessionId, forHTTPHeaderField: "X-Plex-Session-Identifier")
+            do {
+                let (_, resp) = try await URLSession.shared.data(for: req)
+                if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                    DiagLog.log("Plex timeline HTTP \(http.statusCode) for \(ratingKey) state=\(state)", "plex")
+                }
+            } catch {
+                DiagLog.log("Plex timeline failed: \(error.localizedDescription)", "plex")
+            }
+        }
+        // Explicitly scrobble when stopped at >= 90% so Plex marks the item watched,
+        // clears it from Continue Watching / On Deck and advances to the next episode.
+        if state == .stopped, durationSeconds.isFinite, durationSeconds > 0, positionSeconds >= durationSeconds * 0.90 {
+            _ = await setWatched(ratingKey: ratingKey, watched: true)
+        }
+    }
+
+    @discardableResult
+    func setWatched(ratingKey: String, watched: Bool) async -> Bool {
+        guard isSignedIn, !demoMode, let base = URL(string: serverURL),
+              var comps = URLComponents(url: base, resolvingAgainstBaseURL: false) else { return false }
+        comps.path = watched ? "/:/scrobble" : "/:/unscrobble"
+        comps.queryItems = [
+            .init(name: "identifier", value: "com.plexapp.plugins.library"),
+            .init(name: "key", value: ratingKey),
+        ]
+        guard let url = comps.url else { return false }
+        do {
+            let (_, resp) = try await URLSession.shared.data(for: request(url))
+            if let http = resp as? HTTPURLResponse {
+                if (200..<300).contains(http.statusCode) {
+                    DiagLog.log("Plex \(watched ? "scrobble" : "unscrobble") ok for \(ratingKey)", "plex")
+                    return true
+                }
+                DiagLog.log("Plex \(watched ? "scrobble" : "unscrobble") HTTP \(http.statusCode) for \(ratingKey)", "plex")
+            }
+        } catch {
+            DiagLog.log("Plex \(watched ? "scrobble" : "unscrobble") failed: \(error.localizedDescription)", "plex")
+        }
+        return false
+    }
+
+    // MARK: - Rich details & intro/credits markers
+
+    func details(for item: MediaItem) async -> MediaDetails? {
+        guard isSignedIn, !demoMode, let base = URL(string: serverURL),
+              item.source == .plex else { return nil }
+        let ratingKey = String(item.id.dropFirst("plex:".count))
+        guard !ratingKey.isEmpty,
+              var comps = URLComponents(url: base.appendingPathComponent("library/metadata/\(ratingKey)"), resolvingAgainstBaseURL: false) else { return nil }
+        comps.queryItems = [.init(name: "includeMarkers", value: "1")]
+        guard let url = comps.url else { return nil }
+        do {
+            let page = try await send(request(url), as: PlexContainer<PlexMetadata>.self)
+            guard let m = page.MediaContainer.Metadata?.first else { return nil }
+            let parsedMarkers = parseMarkers(from: m)
+            markersCache[ratingKey] = parsedMarkers
+
+            let refreshed = mediaItem(from: m, base: base) ?? item
+            let tokened: (String) -> URL? = { path in
+                if path.hasPrefix("http://") || path.hasPrefix("https://") { return URL(string: path) }
+                guard var c = URLComponents(url: base.appendingPathComponent(path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))), resolvingAgainstBaseURL: false) else { return nil }
+                c.queryItems = [.init(name: "X-Plex-Token", value: self.effectiveServerToken)]
+                return c.url
+            }
+
+            let streams = m.Media?.first?.Part?.first?.Stream ?? []
+            let audioTracks: [String] = streams.filter { $0.streamType == 2 }.map { st in
+                if let label = st.extendedDisplayTitle ?? st.displayTitle, !label.isEmpty { return label }
+                var parts: [String] = []
+                if let lang = st.language, !lang.isEmpty { parts.append(lang) }
+                if let codec = st.codec { parts.append(codec.uppercased()) }
+                if let ch = st.channels { parts.append(ch == 6 ? "5.1" : ch == 8 ? "7.1" : ch == 2 ? "2.0" : "\(ch)ch") }
+                return parts.isEmpty ? "Audio" : parts.joined(separator: " · ")
+            }
+            let subtitleTracks: [String] = streams.filter { $0.streamType == 3 }.map { st in
+                if let label = st.extendedDisplayTitle ?? st.displayTitle, !label.isEmpty { return label }
+                var parts: [String] = []
+                if let lang = st.language, !lang.isEmpty { parts.append(lang) }
+                if let codec = st.codec { parts.append(codec.uppercased()) }
+                return parts.isEmpty ? "Subtitle" : parts.joined(separator: " · ")
+            }
+            let cast: [MediaDetails.CastMember] = (m.Role ?? []).prefix(16).enumerated().map { idx, role in
+                MediaDetails.CastMember(
+                    id: "\(idx)-\(role.tag)",
+                    name: role.tag,
+                    role: role.role,
+                    thumbURL: role.thumb.flatMap(tokened)
+                )
+            }
+            let backdrop = (m.type == "episode" ? (m.grandparentArt ?? m.art ?? m.thumb) : (m.art ?? m.thumb)).flatMap(tokened)
+            return MediaDetails(
+                item: refreshed,
+                tagline: m.tagline,
+                contentRating: m.contentRating,
+                rating: m.audienceRating ?? m.rating,
+                year: m.year,
+                airedDate: m.originallyAvailableAt,
+                studio: m.studio,
+                genres: (m.Genre ?? []).map(\.tag),
+                directors: (m.Director ?? []).map(\.tag),
+                writers: (m.Writer ?? []).map(\.tag),
+                cast: cast,
+                audioTracks: audioTracks,
+                subtitleTracks: subtitleTracks,
+                isWatched: (m.viewCount ?? 0) > 0,
+                markers: parsedMarkers,
+                backdropURL: backdrop
+            )
+        } catch {
+            DiagLog.log("Plex details failed for \(ratingKey): \(error.localizedDescription)", "plex")
+            return nil
+        }
+    }
+
+    func markers(for item: MediaItem) async -> [MediaMarker] {
+        guard isSignedIn, !demoMode, item.source == .plex else { return [] }
+        let ratingKey = String(item.id.dropFirst("plex:".count))
+        if let cached = markersCache[ratingKey] { return cached }
+        guard let d = await details(for: item) else { return [] }
+        return d.markers
+    }
+
+    private func parseMarkers(from m: PlexMetadata) -> [MediaMarker] {
+        (m.Marker ?? []).compactMap { mk in
+            guard let startMs = mk.startTimeOffset, let endMs = mk.endTimeOffset, endMs > startMs else { return nil }
+            let kind: MediaMarker.Kind
+            switch mk.type?.lowercased() {
+            case "intro": kind = .intro
+            case "credits": kind = .credits
+            default: return nil
+            }
+            return MediaMarker(kind: kind, start: Double(startMs) / 1000, end: Double(endMs) / 1000)
+        }
     }
 }
 
@@ -714,7 +854,23 @@ private struct PlexMetadata: Decodable, Sendable {
     let addedAt: Int?
     let lastViewedAt: Int?
     let originallyAvailableAt: String?
+    let tagline: String?
+    let contentRating: String?
+    let rating: Double?
+    let audienceRating: Double?
+    let studio: String?
+    let viewCount: Int?
+    let grandparentArt: String?
+    let Genre: [Tag]?
+    let Director: [Tag]?
+    let Writer: [Tag]?
+    let Role: [RoleTag]?
+    let Marker: [MarkerTag]?
     let Media: [Media]?
+
+    struct Tag: Decodable, Sendable { let tag: String }
+    struct RoleTag: Decodable, Sendable { let tag: String; let role: String?; let thumb: String? }
+    struct MarkerTag: Decodable, Sendable { let type: String?; let startTimeOffset: Int?; let endTimeOffset: Int? }
 
     /// "2024-03-01" → 20240301, for sorting merged sections by release date.
     var releaseDay: Int? {
@@ -746,6 +902,9 @@ private struct PlexMetadata: Decodable, Sendable {
         let colorPrimaries: String?
         let colorTrc: String?
         let DOVIPresent: Bool?
+        let displayTitle: String?
+        let extendedDisplayTitle: String?
+        let language: String?
     }
 }
 

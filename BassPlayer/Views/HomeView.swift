@@ -35,6 +35,13 @@ struct HomeView: View {
                 .padding(Metrics.pagePadding)
             }
             .navigationTitle("Bass Player")
+            .navigationDestination(for: MediaItem.self) { item in
+                if item.isShow {
+                    ShowEpisodesView(show: item)
+                } else {
+                    MediaDetailView(item: item)
+                }
+            }
         }
     }
 
@@ -44,7 +51,7 @@ struct HomeView: View {
             ScrollView(.horizontal) {
                 LazyHStack(alignment: .top, spacing: Metrics.spacing) {
                     ForEach(library.continueWatching.prefix(12)) { item in
-                        CardButton { library.play(item) } label: {
+                        OpenItemButton(item: item) {
                             PosterCard(item: item, progress: library.progress(for: item))
                                 .frame(width: Metrics.posterMin)
                         }
@@ -68,7 +75,7 @@ struct HomeView: View {
             ScrollView(.horizontal) {
                 LazyHStack(alignment: .top, spacing: Metrics.spacing) {
                     ForEach(recentlyPlayedItems.prefix(12)) { item in
-                        CardButton { library.play(item) } label: {
+                        OpenItemButton(item: item) {
                             PosterCard(item: item, progress: library.progress(for: item))
                                 .frame(width: Metrics.posterMin)
                         }

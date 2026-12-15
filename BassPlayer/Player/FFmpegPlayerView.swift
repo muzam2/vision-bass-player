@@ -165,13 +165,22 @@ final class FFmpegSession: ObservableObject {
     private var pollTimer: Timer?
     private let bassLink: BassLink
     private var sponsorSkipper = SponsorSkipper()
+    private var mediaMarkers: [MediaMarker] = []
+    private var dismissedIntroStart: Double? = nil
+    private var dismissedCredits = false
     @Published private(set) var sponsorSkips = 0
     @Published private(set) var finished = false
+    /// Non-nil only while playback sits inside a Plex/Jellyfin intro marker (changes at most
+    /// twice per episode, so it never triggers steady SwiftUI redraws during playback).
+    @Published private(set) var activeIntroEnd: Double? = nil
+    /// True during a credits marker or the final 45 s of a TV episode (when not dismissed).
+    @Published private(set) var inCreditsOrEnding = false
     private var item: MediaItem?
     private weak var library: LibraryStore?
     private var lastProgressSave: Date = .distantPast
     private var lastServerReport: Date = .distantPast
     private var reportedStart = false
+    private var reportedStopped = false
     private var lastKnownPosition: Double = 0
     private var lastKnownDuration: Double = 0
 
@@ -409,6 +418,44 @@ final class FFmpegSession: ObservableObject {
         sponsorSkipper.segments = segments
     }
 
+    func setMarkers(_ markers: [MediaMarker]) {
+        mediaMarkers = markers
+    }
+
+    func skipIntro() {
+        guard let end = activeIntroEnd, let layer = coordinator?.playerLayer else { return }
+        DiagLog.log(String(format: "skip intro → %.1f s", end), "player")
+        activeIntroEnd = nil
+        layer.seek(time: end, autoPlay: true) { _ in }
+    }
+
+    func dismissIntro() {
+        if let m = mediaMarkers.first(where: { $0.kind == .intro && $0.end == activeIntroEnd }) {
+            dismissedIntroStart = m.start
+        }
+        activeIntroEnd = nil
+    }
+
+    func dismissCredits() {
+        dismissedCredits = true
+        inCreditsOrEnding = false
+    }
+
+    /// Called when the player reaches `.playedToTheEnd` (from `PlaybackController` or `poll`),
+    /// guaranteeing 100% completion is reported & scrobbled before autoplay stops the session.
+    func markFinished() {
+        guard !finished else { return }
+        finished = true
+        if lastKnownDuration > 0 { lastKnownPosition = lastKnownDuration }
+        guard let item, let library, lastKnownDuration > 0 else { return }
+        library.savePosition(lastKnownDuration, duration: lastKnownDuration, for: item)
+        if !reportedStopped {
+            reportedStopped = true
+            let dur = lastKnownDuration
+            Task { await library.report(item, position: dur, duration: dur, state: .stopped) }
+        }
+    }
+
     /// Run one poll immediately (e.g. right after `makeView` so `frameSink` is bound without a 0.5 s gap).
     func pollNow() {
         poll()
@@ -423,7 +470,8 @@ final class FFmpegSession: ObservableObject {
         ImmersiveScreenBridge.shared.consumerChanged = nil
         tap.detach()
         tapInstalled = false
-        if let item, let library, lastKnownPosition > 0 {
+        if !reportedStopped, let item, let library, lastKnownPosition > 0 {
+            reportedStopped = true
             library.savePosition(lastKnownPosition, duration: lastKnownDuration, for: item)
             let pos = lastKnownPosition, dur = lastKnownDuration
             Task { await library.report(item, position: pos, duration: dur, state: .stopped) }
@@ -452,9 +500,23 @@ final class FFmpegSession: ObservableObject {
             Task { await library.report(item, position: pos, duration: lastKnownDuration, state: .progress) }
         }
         if layer.state == .playedToTheEnd, !finished {
-            finished = true
-            library.savePosition(lastKnownDuration, duration: lastKnownDuration, for: item)
+            markFinished()
         }
+        // Intro / credits prompts: only assign when state flips so 60 fps playback never judders.
+        let introEnd = mediaMarkers.first {
+            $0.kind == .intro && pos >= $0.start && pos < $0.end - 1.0 && dismissedIntroStart != $0.start
+        }?.end
+        if activeIntroEnd != introEnd { activeIntroEnd = introEnd }
+
+        let creditsNow: Bool
+        if item.isEpisode, !dismissedCredits {
+            let inCreditsMarker = mediaMarkers.contains { $0.kind == .credits && pos >= $0.start && pos < $0.end }
+            let nearEnd = lastKnownDuration > 180 && pos >= lastKnownDuration - 45
+            creditsNow = inCreditsMarker || nearEnd
+        } else {
+            creditsNow = false
+        }
+        if inCreditsOrEnding != creditsNow { inCreditsOrEnding = creditsNow }
         if let end = library.sleepTimerEnd, now >= end {
             layer.pause()
             library.sleepTimerEnd = nil
@@ -638,6 +700,7 @@ struct FFmpegPlayerView: View {
     let item: MediaItem
     let url: URL
     var onFinished: (() -> Void)? = nil
+    var onNextEpisode: (() -> Void)? = nil
 
     @EnvironmentObject private var bassLink: BassLink
     @EnvironmentObject private var library: LibraryStore
@@ -701,11 +764,26 @@ struct FFmpegPlayerView: View {
     @ViewBuilder
     private func playerView(session: FFmpegSession) -> some View {
         #if os(visionOS)
-        FFmpegPlayerChrome(item: item, url: url, playback: playback, session: session)
+        FFmpegPlayerChrome(item: item, url: url, playback: playback, session: session, onNextEpisode: onNextEpisode)
         #else
         KSVideoPlayerView(coordinator: playback.coordinator, url: url, options: session.options, title: item.title,
                           subtitleDataSouce: item.subtitleURLs.isEmpty ? nil : URLSubtitleDataSouce(urls: item.subtitleURLs))
             .overlay(alignment: .topTrailing) { statusChip(session).padding(12) }
+            .overlay(alignment: .bottomTrailing) {
+                if session.activeIntroEnd != nil {
+                    Button { session.skipIntro() } label: {
+                        Label("Skip Intro", systemImage: "forward.fill")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .padding(32)
+                } else if session.inCreditsOrEnding, let onNextEpisode, let next = library.next(after: item) {
+                    Button { onNextEpisode() } label: {
+                        Label("Next: \(next.episodeCode)", systemImage: "forward.end.fill")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .padding(32)
+                }
+            }
         #endif
     }
 

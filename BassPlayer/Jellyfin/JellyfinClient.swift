@@ -33,6 +33,8 @@ final class JellyfinClient: ObservableObject, MediaServerClient {
     @Published private(set) var shelves: [Shelf] = []
     @Published private(set) var isLoadingShelves = false
     private var shelfGeneration = 0
+    /// Cached intro/credits markers per itemId.
+    private var markersCache: [String: [MediaMarker]] = [:]
 
     init() {
         serverURL = defaults.string(forKey: "jf.server") ?? ""
@@ -141,6 +143,7 @@ final class JellyfinClient: ObservableObject, MediaServerClient {
         items = []
         shelves = []
         episodesByShow = [:]
+        markersCache = [:]
         isBusy = false
         isLoadingShelves = false
     }
@@ -362,9 +365,9 @@ final class JellyfinClient: ObservableObject, MediaServerClient {
         return mi
     }
 
-    // MARK: - Playback reporting (Continue Watching on the server)
+    // MARK: - Playback reporting (Continue Watching / watched on the server)
 
-    func reportPlayback(itemId: String, positionSeconds: Double, state: PlaybackReportState) async {
+    func reportPlayback(itemId: String, positionSeconds: Double, durationSeconds: Double = 0, state: PlaybackReportState) async {
         guard isSignedIn, !demoMode, positionSeconds.isFinite else { return }
         let ticks = Int64(max(0, positionSeconds) * 10_000_000)
         let path: String
@@ -374,8 +377,142 @@ final class JellyfinClient: ObservableObject, MediaServerClient {
         case .stopped: path = "Sessions/Playing/Stopped"
         }
         struct Body: Encodable { let ItemId: String; let PositionTicks: Int64; let IsPaused: Bool; let PlayMethod: String }
-        guard let req = try? request(path, method: "POST", body: Body(ItemId: itemId, PositionTicks: ticks, IsPaused: false, PlayMethod: "DirectPlay")) else { return }
-        _ = try? await URLSession.shared.data(for: req)
+        if let req = try? request(path, method: "POST", body: Body(ItemId: itemId, PositionTicks: ticks, IsPaused: false, PlayMethod: "DirectPlay")) {
+            do {
+                let (_, resp) = try await URLSession.shared.data(for: req)
+                if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                    DiagLog.log("Jellyfin \(path) HTTP \(http.statusCode) for \(itemId)", "jellyfin")
+                }
+            } catch {
+                DiagLog.log("Jellyfin \(path) failed: \(error.localizedDescription)", "jellyfin")
+            }
+        }
+        if state == .stopped, durationSeconds.isFinite, durationSeconds > 0, positionSeconds >= durationSeconds * 0.90 {
+            _ = await setWatched(itemId: itemId, watched: true)
+        }
+    }
+
+    @discardableResult
+    func setWatched(itemId: String, watched: Bool) async -> Bool {
+        guard isSignedIn, !demoMode, let userId else { return false }
+        guard let req = try? request("Users/\(userId)/PlayedItems/\(itemId)", method: watched ? "POST" : "DELETE") else { return false }
+        do {
+            let (_, resp) = try await URLSession.shared.data(for: req)
+            if let http = resp as? HTTPURLResponse {
+                if (200..<300).contains(http.statusCode) {
+                    DiagLog.log("Jellyfin mark \(watched ? "watched" : "unwatched") ok for \(itemId)", "jellyfin")
+                    return true
+                }
+                DiagLog.log("Jellyfin mark \(watched ? "watched" : "unwatched") HTTP \(http.statusCode) for \(itemId)", "jellyfin")
+            }
+        } catch {
+            DiagLog.log("Jellyfin mark \(watched ? "watched" : "unwatched") failed: \(error.localizedDescription)", "jellyfin")
+        }
+        return false
+    }
+
+    // MARK: - Rich details & intro/credits markers
+
+    func details(for item: MediaItem) async -> MediaDetails? {
+        guard isSignedIn, !demoMode, let userId, let base = baseURL, item.source == .jellyfin else { return nil }
+        let itemId = String(item.id.dropFirst("jellyfin:".count))
+        guard !itemId.isEmpty else { return nil }
+        async let fetchedMarkers = markers(for: item)
+        do {
+            let req = try request("Users/\(userId)/Items/\(itemId)")
+            let jf = try await send(req, as: JellyfinItem.self)
+            let refreshed = mediaItem(from: jf) ?? item
+            let streams = jf.MediaSources?.first?.MediaStreams ?? []
+            let audioTracks = streams.filter { $0.Type == "Audio" }.map { st in
+                if let t = st.DisplayTitle, !t.isEmpty { return t }
+                var parts: [String] = []
+                if let lang = st.Language, !lang.isEmpty { parts.append(lang.uppercased()) }
+                if let c = st.Codec { parts.append(c.uppercased()) }
+                if let ch = st.Channels { parts.append(ch == 6 ? "5.1" : ch == 8 ? "7.1" : ch == 2 ? "2.0" : "\(ch)ch") }
+                return parts.isEmpty ? "Audio" : parts.joined(separator: " · ")
+            }
+            let subtitleTracks = streams.filter { $0.Type == "Subtitle" }.map { st in
+                if let t = st.DisplayTitle, !t.isEmpty { return t }
+                var parts: [String] = []
+                if let lang = st.Language, !lang.isEmpty { parts.append(lang.uppercased()) }
+                if let c = st.Codec { parts.append(c.uppercased()) }
+                return parts.isEmpty ? "Subtitle" : parts.joined(separator: " · ")
+            }
+            let people = jf.People ?? []
+            let directors = people.filter { $0.Type == "Director" }.compactMap(\.Name)
+            let writers = people.filter { $0.Type == "Writer" }.compactMap(\.Name)
+            let cast: [MediaDetails.CastMember] = people.filter { $0.Type == "Actor" || $0.Type == "GuestStar" }.prefix(16).enumerated().map { idx, p in
+                let thumb: URL? = p.Id.flatMap { pid in
+                    guard p.PrimaryImageTag != nil else { return nil }
+                    return makeURL(base: base, path: "Items/\(pid)/Images/Primary", query: [.init(name: "maxHeight", value: "240"), .init(name: "quality", value: "85")])
+                }
+                return MediaDetails.CastMember(id: p.Id ?? "\(idx)-\(p.Name ?? "")", name: p.Name ?? "", role: p.Role, thumbURL: thumb)
+            }
+            let backdrop: URL?
+            if jf.Type == "Episode", let sid = jf.SeriesId {
+                backdrop = makeURL(base: base, path: "Items/\(sid)/Images/Backdrop/0", query: [.init(name: "maxWidth", value: "1280"), .init(name: "quality", value: "85")])
+                    ?? backdropURL(for: jf, base: base)
+            } else {
+                backdrop = backdropURL(for: jf, base: base)
+            }
+            let aired = jf.PremiereDate.map { String($0.prefix(10)) }
+            return MediaDetails(
+                item: refreshed,
+                tagline: jf.Taglines?.first,
+                contentRating: jf.OfficialRating,
+                rating: jf.CommunityRating,
+                year: jf.ProductionYear,
+                airedDate: aired,
+                studio: jf.Studios?.first?.Name,
+                genres: jf.Genres ?? [],
+                directors: directors,
+                writers: writers,
+                cast: cast,
+                audioTracks: audioTracks,
+                subtitleTracks: subtitleTracks,
+                isWatched: jf.UserData?.Played ?? false,
+                markers: await fetchedMarkers,
+                backdropURL: backdrop
+            )
+        } catch {
+            DiagLog.log("Jellyfin details failed for \(itemId): \(error.localizedDescription)", "jellyfin")
+            return nil
+        }
+    }
+
+    func markers(for item: MediaItem) async -> [MediaMarker] {
+        guard isSignedIn, !demoMode, item.source == .jellyfin else { return [] }
+        let itemId = String(item.id.dropFirst("jellyfin:".count))
+        guard !itemId.isEmpty else { return [] }
+        if let cached = markersCache[itemId] { return cached }
+
+        var found: [MediaMarker] = []
+        // 1) Jellyfin 10.9+ native MediaSegments API.
+        if let req = try? request("MediaSegments/\(itemId)") {
+            if let page = try? await send(req, as: JellyfinSegmentsPage.self) {
+                found = (page.Items ?? []).compactMap { seg in
+                    guard let s = seg.StartTicks, let e = seg.EndTicks, e > s else { return nil }
+                    switch seg.Type?.lowercased() {
+                    case "intro": return MediaMarker(kind: .intro, start: Double(s) / 10_000_000, end: Double(e) / 10_000_000)
+                    case "outro", "credits": return MediaMarker(kind: .credits, start: Double(s) / 10_000_000, end: Double(e) / 10_000_000)
+                    default: return nil
+                    }
+                }
+            }
+        }
+        // 2) Fallback: Jellyfin Intro Skipper plugin API.
+        if found.isEmpty, let req = try? request("Episode/\(itemId)/IntroSkipperSegments") {
+            if let skip = try? await send(req, as: IntroSkipperResponse.self) {
+                if let i = skip.Introduction, let s = i.IntroStart, let e = i.IntroEnd, e > s {
+                    found.append(MediaMarker(kind: .intro, start: s, end: e))
+                }
+                if let c = skip.Credits, let s = c.IntroStart, let e = c.IntroEnd, e > s {
+                    found.append(MediaMarker(kind: .credits, start: s, end: e))
+                }
+            }
+        }
+        markersCache[itemId] = found
+        return found
     }
 }
 
@@ -479,8 +616,24 @@ struct JellyfinItem: Decodable, Sendable {
     let Path: String?
     let Video3DFormat: String?
     let BackdropImageTags: [String]?
+    let OfficialRating: String?
+    let CommunityRating: Double?
+    let PremiereDate: String?
+    let Taglines: [String]?
+    let Genres: [String]?
+    let Studios: [NamedTag]?
+    let People: [Person]?
     let UserData: UserData?
     let MediaSources: [MediaSource]?
+
+    struct NamedTag: Decodable, Sendable { let Name: String? }
+    struct Person: Decodable, Sendable {
+        let Id: String?
+        let Name: String?
+        let Role: String?
+        let `Type`: String?
+        let PrimaryImageTag: String?
+    }
 
     struct UserData: Decodable, Sendable {
         let PlaybackPositionTicks: Int64?
@@ -507,6 +660,25 @@ struct JellyfinItem: Decodable, Sendable {
         let CodecTag: String?
         let Index: Int?
         let IsExternal: Bool?
+        let DisplayTitle: String?
+    }
+}
+
+private struct JellyfinSegmentsPage: Decodable, Sendable {
+    let Items: [Segment]?
+    struct Segment: Decodable, Sendable {
+        let `Type`: String?
+        let StartTicks: Int64?
+        let EndTicks: Int64?
+    }
+}
+
+private struct IntroSkipperResponse: Decodable, Sendable {
+    let Introduction: Seg?
+    let Credits: Seg?
+    struct Seg: Decodable, Sendable {
+        let IntroStart: Double?
+        let IntroEnd: Double?
     }
 }
 

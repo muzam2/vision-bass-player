@@ -126,6 +126,14 @@ final class PlaybackController: ObservableObject {
         _ = coordinator.makeView(url: url, options: s.options)
         // Bind frameSink and frame pacing immediately without waiting for the 0.5 s poll timer.
         s.pollNow()
+        if item.source == .plex || item.source == .jellyfin {
+            Task { [weak self, weak s] in
+                let markers = await library.markers(for: item)
+                guard let self, let s, self.session === s, !markers.isEmpty else { return }
+                s.setMarkers(markers)
+                DiagLog.log("loaded \(markers.count) markers for \(item.title)", "player")
+            }
+        }
         DiagLog.log("begin \(item.source.rawValue) · \(item.title)", "playback")
         return s
     }
@@ -160,9 +168,12 @@ final class PlaybackController: ObservableObject {
     private func handle(state: KSPlayerState, layer: KSPlayerLayer) {
         self.state = state
         DiagLog.log("state \(state)", "playback")
-        if state == .playedToTheEnd, detachedForImmersive {
-            // No player window exists in the cinema, so the window's autoplay cannot run.
-            Task { await autoplayNextInCinema() }
+        if state == .playedToTheEnd {
+            session?.markFinished()
+            if detachedForImmersive {
+                // No player window exists in the cinema, so the window's autoplay cannot run.
+                Task { await autoplayNextInCinema() }
+            }
         }
         if state == .readyToPlay {
             let a = layer.player.tracks(mediaType: .audio).map { "\($0.trackID):\($0.name)" }
@@ -179,17 +190,28 @@ final class PlaybackController: ObservableObject {
     private func autoplayNextInCinema() async {
         guard let library, let item, library.autoplayNext, let next = library.next(after: item) else { return }
         DiagLog.log("cinema autoplay → \(next.title)", "playback")
+        await switchInCinema(from: item, to: next, library: library)
+    }
+
+    /// Manually advance to the next episode while staying inside the cinema screen.
+    func playNextInCinema() async {
+        guard let library, let item, let next = library.next(after: item) else { return }
+        DiagLog.log("next episode (cinema) → \(next.title)", "playback")
+        await switchInCinema(from: item, to: next, library: library)
+    }
+
+    private func switchInCinema(from current: MediaItem, to next: MediaItem, library: LibraryStore) async {
         do {
             let resolved = try await library.resolve(next)
-            guard detachedForImmersive, self.item?.id == item.id else { return }   // the user moved on meanwhile
-            guard let url = library.url(for: resolved) else { DiagLog.log("autoplay: no stream URL", "playback"); return }
+            guard detachedForImmersive, self.item?.id == current.id else { return }   // the user moved on meanwhile
+            guard let url = library.url(for: resolved) else { DiagLog.log("next episode: no stream URL", "playback"); return }
             let s = begin(item: resolved, url: url, library: library, leadMs: leadMs)
             let stereo = library.effectiveStereo(for: resolved)
             s.setStereo(stereo, immersiveStereo: stereo.isPacked || stereo == .mvcPacked)
             ImmersiveScreenBridge.shared.projection = library.effectiveProjection(for: resolved)
             if resolved.source == .youtube { s.setSponsorSegments(await library.youtube.sponsorSegments(for: resolved)) }
         } catch {
-            DiagLog.log("autoplay resolve failed: \(error.localizedDescription)", "playback")
+            DiagLog.log("next episode resolve failed: \(error.localizedDescription)", "playback")
         }
     }
 }

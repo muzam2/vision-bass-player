@@ -50,6 +50,7 @@ struct ImmersiveScreenView: View {
         var lastStatusLog = Date.distantPast
         var controls: Entity?
         var subtitles: Entity?
+        var prompts: Entity?
         var lastAspectLog = ""
     }
 
@@ -58,6 +59,7 @@ struct ImmersiveScreenView: View {
 
     private static let controlsID = "controls"
     private static let subtitlesID = "subtitles"
+    private static let promptsID = "prompts"
     /// SwiftUI points per metre for RealityView attachments at scale 1.
     private static let pointsPerMetre: Float = 1360
 
@@ -102,6 +104,10 @@ struct ImmersiveScreenView: View {
                 state.subtitles = subs
                 root.addChild(subs)
             }
+            if let prompts = attachments.entity(for: Self.promptsID) {
+                state.prompts = prompts
+                hud.addChild(prompts)
+            }
             placeAttachments()
 
             // Head tracking for recentre; the device anchor needs no user permission.
@@ -138,6 +144,11 @@ struct ImmersiveScreenView: View {
             applyDome()
             placeAttachments()
             state.controls?.isEnabled = showControls
+            let hasPrompt: Bool = {
+                guard !showControls, let item = playback.item, let session = playback.session else { return false }
+                return session.activeIntroEnd != nil || (session.inCreditsOrEnding && library.next(after: item) != nil)
+            }()
+            state.prompts?.isEnabled = hasPrompt
         } attachments: {
             Attachment(id: Self.controlsID) {
                 ImmersiveControlPanel(debugLine: debugLine, onInteract: { scheduleHide() })
@@ -145,6 +156,13 @@ struct ImmersiveScreenView: View {
             Attachment(id: Self.subtitlesID) {
                 SubtitleOverlay(model: playback.coordinator.subtitleModel, base: 30)
                     .frame(width: 1800, height: 360, alignment: .bottom)
+            }
+            Attachment(id: Self.promptsID) {
+                if let item = playback.item, let session = playback.session {
+                    PlaybackPromptPill(item: item, session: session) {
+                        Task { await playback.playNextInCinema() }
+                    }
+                }
             }
         }
         .onChange(of: model.recentreRequest) { _, _ in recentre() }
@@ -322,6 +340,11 @@ struct ImmersiveScreenView: View {
             c.position = .zero
             c.orientation = simd_quatf(angle: 0, axis: [1, 0, 0])
         }
+        if let p = state.prompts {
+            p.scale = SIMD3<Float>(repeating: 1)
+            p.position = [0.28, 0.08, 0]
+            p.orientation = simd_quatf(angle: 0, axis: [1, 0, 0])
+        }
         if let subs = state.subtitles {
             let k = vr ? max(0.8, Float(model.distance) / 2.2) : Float(model.width) * 0.8 / (1800 / Self.pointsPerMetre)
             subs.scale = SIMD3<Float>(repeating: k)
@@ -435,7 +458,9 @@ struct ImmersiveControlPanel: View {
                         }
                     }
                 }
-                TransportBar(item: item, playback: playback, session: session, onInteract: onInteract)
+                TransportBar(item: item, playback: playback, session: session,
+                             onNextEpisode: { Task { await playback.playNextInCinema() } },
+                             onInteract: onInteract)
             } else if rp.cinemaShowing, rp.state == .streaming {
                 HStack(spacing: 14) {
                     Text("PlayStation").font(.title3.weight(.semibold)).lineLimit(1)

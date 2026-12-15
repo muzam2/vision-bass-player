@@ -17,9 +17,16 @@ struct PlayerView: View {
             if let resolved, let url = library.url(for: resolved) {
                 switch library.effectiveBackend(for: resolved) {
                 case .ffmpeg:
-                    FFmpegPlayerView(item: resolved, url: url) {
-                        if library.autoplayNext, let next = library.next(after: item) { onPlayNext?(next) }
-                    }
+                    FFmpegPlayerView(
+                        item: resolved,
+                        url: url,
+                        onFinished: {
+                            if library.autoplayNext, let next = library.next(after: resolved) { onPlayNext?(next) }
+                        },
+                        onNextEpisode: {
+                            if let next = library.next(after: resolved) { onPlayNext?(next) }
+                        }
+                    )
                 case .avplayer:
                     AVPlayerBackendView(item: resolved, url: url)
                 }
@@ -46,6 +53,13 @@ struct PlayerView: View {
         .toolbar(.hidden, for: .navigationBar)   // the player chrome carries its own title + controls
         #else
         .toolbar {
+            if let next = library.next(after: resolved ?? item) {
+                ToolbarItem(placement: .automatic) {
+                    Button { onPlayNext?(next) } label: {
+                        Label("Next: \(next.episodeCode)", systemImage: "forward.end.fill")
+                    }
+                }
+            }
             ToolbarItem(placement: .automatic) { StereoPickerMenu(item: resolved ?? item) }
         }
         #endif

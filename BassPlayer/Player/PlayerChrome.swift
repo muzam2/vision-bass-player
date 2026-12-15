@@ -14,6 +14,7 @@ struct FFmpegPlayerChrome: View {
     let url: URL
     @ObservedObject var playback: PlaybackController
     @ObservedObject var session: FFmpegSession
+    var onNextEpisode: (() -> Void)? = nil
 
     @EnvironmentObject private var library: LibraryStore
     @EnvironmentObject private var immersive: ImmersiveScreenModel
@@ -42,6 +43,18 @@ struct FFmpegPlayerChrome: View {
                     .opacity(showControls ? 1 : 0)
                     .allowsHitTesting(showControls)
                     .animation(.easeInOut(duration: 0.2), value: showControls)
+
+                if !showControls {
+                    VStack {
+                        Spacer()
+                        HStack {
+                            Spacer()
+                            PlaybackPromptPill(item: item, session: session, onNextEpisode: onNextEpisode)
+                        }
+                    }
+                    .padding(.horizontal, 28)
+                    .padding(.bottom, 32)
+                }
             }
         }
         .contentShape(Rectangle())
@@ -130,6 +143,7 @@ struct FFmpegPlayerChrome: View {
             Spacer()
             TransportBar(item: item, playback: playback, session: session,
                          onScreenSettings: { scheduleHide(); showScreenSettings = true },
+                         onNextEpisode: onNextEpisode,
                          onInteract: { scheduleHide() })
                 .padding(.horizontal, 20).padding(.vertical, 14)
                 .glassBackgroundEffect()
@@ -143,9 +157,12 @@ struct TransportBar: View {
     let item: MediaItem
     @ObservedObject var playback: PlaybackController
     @ObservedObject var session: FFmpegSession
+    @EnvironmentObject private var library: LibraryStore
     /// Opens the screen-settings sheet (window) — nil inside the cinema screen, where the
     /// panel has its own size/distance controls.
     var onScreenSettings: (() -> Void)? = nil
+    /// Jumps immediately to the next episode (window swaps item; cinema switches in place).
+    var onNextEpisode: (() -> Void)? = nil
     /// Called on any control interaction so the host resets its auto-hide timer.
     var onInteract: () -> Void = {}
 
@@ -159,6 +176,18 @@ struct TransportBar: View {
                 }
                 .font(.title)
                 Button { onInteract(); playback.coordinator.skip(interval: 30) } label: { Image(systemName: "goforward.30") }
+                if let next = library.next(after: item), let onNextEpisode {
+                    Button { onInteract(); onNextEpisode() } label: { Image(systemName: "forward.end.fill") }
+                        .help("Next: \(next.episodeCode) · \(next.title)")
+                }
+                if session.activeIntroEnd != nil {
+                    Button { onInteract(); session.skipIntro() } label: {
+                        Label("Skip Intro", systemImage: "forward.fill")
+                            .font(.callout.weight(.semibold))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                }
                 if playback.state == .buffering { ProgressView().controlSize(.small) }
                 Spacer()
                 AudioTrackMenu(playback: playback, onInteract: onInteract)
@@ -207,6 +236,49 @@ struct StopButton: View {
         .buttonStyle(.bordered)
         .padding(.horizontal, 6).padding(.vertical, 4)
         .glassBackgroundEffect()
+    }
+}
+
+/// Floating "Skip Intro" / "Next Episode" pill shown while controls are hidden (in both the
+/// flat player window and the cinema HUD). Renders nothing unless a prompt is active.
+struct PlaybackPromptPill: View {
+    let item: MediaItem
+    @ObservedObject var session: FFmpegSession
+    var onNextEpisode: (() -> Void)? = nil
+    @EnvironmentObject private var library: LibraryStore
+
+    var body: some View {
+        if session.activeIntroEnd != nil {
+            HStack(spacing: 8) {
+                Button { session.skipIntro() } label: {
+                    Label("Skip Intro", systemImage: "forward.fill")
+                        .font(.headline)
+                }
+                .buttonStyle(.borderedProminent)
+                Button { session.dismissIntro() } label: {
+                    Image(systemName: "xmark")
+                }
+                .buttonStyle(.borderless)
+                .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 14).padding(.vertical, 10)
+            .glassBackgroundEffect()
+        } else if session.inCreditsOrEnding, let onNextEpisode, let next = library.next(after: item) {
+            HStack(spacing: 10) {
+                Button { onNextEpisode() } label: {
+                    Label("Next: \(next.episodeCode)", systemImage: "forward.end.fill")
+                        .font(.headline)
+                }
+                .buttonStyle(.borderedProminent)
+                Button { session.dismissCredits() } label: {
+                    Image(systemName: "xmark")
+                }
+                .buttonStyle(.borderless)
+                .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 14).padding(.vertical, 10)
+            .glassBackgroundEffect()
+        }
     }
 }
 

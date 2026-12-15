@@ -63,7 +63,13 @@ struct LibraryGridView: View {
                 }
             }
             .navigationTitle(source.label)
-            .navigationDestination(for: MediaItem.self) { ShowEpisodesView(show: $0) }
+            .navigationDestination(for: MediaItem.self) { item in
+                if item.isShow {
+                    ShowEpisodesView(show: item)
+                } else {
+                    MediaDetailView(item: item)
+                }
+            }
             .navigationDestination(for: ShelfLink.self) { ShelfGridView(link: $0) }
             #if !os(tvOS)
             // tvOS's .searchable takes over the top of the screen with a keyboard that sits on
@@ -338,8 +344,8 @@ struct ShowEpisodesView: View {
                                       detail: "\(season.episodes.count)")
                         LazyVGrid(columns: Metrics.videoColumns, alignment: .leading, spacing: Metrics.spacing) {
                             ForEach(season.episodes) { ep in
-                                CardButton { library.play(ep) } label: {
-                                    EpisodeCard(item: ep, progress: library.progress(for: ep))
+                                OpenItemButton(item: ep) {
+                                    EpisodeCard(item: ep, progress: library.displayProgress(for: ep))
                                 }
                             }
                         }

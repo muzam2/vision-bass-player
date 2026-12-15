@@ -251,14 +251,22 @@ final class LibraryStore: ObservableObject {
 
     // MARK: - Playback
 
+    /// Fraction of runtime considered watched (matches Plex/Jellyfin's 90% end-credits threshold).
+    static let watchedThreshold: Double = 0.90
+
     /// Start playing an item. tvOS presents it full screen; visionOS opens the player window
-    /// (RootView watches `playCounter`).
-    func play(_ item: MediaItem) {
-        // Make autoplay-next work for an episode started from Continue Watching too.
-        if let key = item.parentShowKey, item.source == .plex || item.source == .jellyfin {
-            Task { _ = try? await episodes(showKey: key, source: item.source) }
+    /// (RootView watches `playCounter`). Pass `fromStart: true` to ignore resume positions.
+    func play(_ item: MediaItem, fromStart: Bool = false) {
+        var toPlay = item
+        if fromStart {
+            clearPosition(for: item)
+            toPlay.serverResumeSeconds = nil
         }
-        nowPlaying = item
+        // Make autoplay-next work for an episode started from Continue Watching too.
+        if let key = toPlay.parentShowKey, toPlay.source == .plex || toPlay.source == .jellyfin {
+            Task { _ = try? await episodes(showKey: key, source: toPlay.source) }
+        }
+        nowPlaying = toPlay
         playCounter += 1
     }
 
@@ -342,18 +350,30 @@ final class LibraryStore: ObservableObject {
         return item.serverResumeSeconds
     }
 
+    func clearPosition(for item: MediaItem) {
+        let had = defaults.double(forKey: "pos.\(item.id)") > 0
+        defaults.removeObject(forKey: "pos.\(item.id)")
+        defaults.removeObject(forKey: "dur.\(item.id)")
+        if had { objectWillChange.send() }
+    }
+
     func savePosition(_ seconds: Double, duration: Double, for item: MediaItem) {
         guard seconds.isFinite else { return }
         let validDuration = duration.isFinite && duration > 0 ? duration : 0
-        // Near the end counts as finished: clear so the next play starts fresh.
-        if validDuration > 0, seconds > validDuration * 0.95 || seconds < 15 {
+        let hadPos = defaults.double(forKey: "pos.\(item.id)") > 0
+        // Near the end (>= 90%, end credits) counts as finished: clear so Continue Watching
+        // drops the item and the next play starts fresh.
+        if validDuration > 0, seconds >= validDuration * Self.watchedThreshold || seconds < 15 {
             defaults.removeObject(forKey: "pos.\(item.id)")
             defaults.removeObject(forKey: "dur.\(item.id)")
+            if hadPos { objectWillChange.send() }
         } else {
-            defaults.set(max(0, seconds), forKey: "pos.\(item.id)")
+            let clamped = max(0, seconds)
+            defaults.set(clamped, forKey: "pos.\(item.id)")
             if validDuration > 0 {
                 defaults.set(validDuration, forKey: "dur.\(item.id)")
             }
+            if !hadPos && clamped > 0 { objectWillChange.send() }
         }
     }
 
@@ -362,7 +382,7 @@ final class LibraryStore: ObservableObject {
         guard !DemoData.isEnabled else { return }
         switch item.source {
         case .jellyfin:
-            await jellyfin.reportPlayback(itemId: String(item.id.dropFirst("jellyfin:".count)), positionSeconds: position, state: state)
+            await jellyfin.reportPlayback(itemId: String(item.id.dropFirst("jellyfin:".count)), positionSeconds: position, durationSeconds: duration, state: state)
         case .plex:
             await plex.reportPlayback(ratingKey: String(item.id.dropFirst("plex:".count)), positionSeconds: position, durationSeconds: duration, state: state)
         default: break
@@ -371,6 +391,40 @@ final class LibraryStore: ObservableObject {
         // Recently Watched change, so fetch the rows again.
         if state == .stopped, item.source == .plex || item.source == .jellyfin {
             await refreshShelves(item.source)
+        }
+    }
+
+    /// Mark an item watched or unwatched on Plex / Jellyfin and refresh Continue Watching.
+    @discardableResult
+    func markWatched(_ item: MediaItem, watched: Bool) async -> Bool {
+        if watched { clearPosition(for: item) }
+        guard !DemoData.isEnabled else { return true }
+        let ok: Bool
+        switch item.source {
+        case .plex:
+            ok = await plex.setWatched(ratingKey: String(item.id.dropFirst("plex:".count)), watched: watched)
+        case .jellyfin:
+            ok = await jellyfin.setWatched(itemId: String(item.id.dropFirst("jellyfin:".count)), watched: watched)
+        default:
+            return false
+        }
+        if ok { await refreshShelves(item.source) }
+        return ok
+    }
+
+    func details(for item: MediaItem) async -> MediaDetails? {
+        switch item.source {
+        case .plex: return await plex.details(for: item)
+        case .jellyfin: return await jellyfin.details(for: item)
+        default: return nil
+        }
+    }
+
+    func markers(for item: MediaItem) async -> [MediaMarker] {
+        switch item.source {
+        case .plex: return await plex.markers(for: item)
+        case .jellyfin: return await jellyfin.markers(for: item)
+        default: return []
         }
     }
 

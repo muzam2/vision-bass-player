@@ -44,15 +44,19 @@ extension View {
     }
 }
 
-/// A card that plays a film/episode, or opens a series' episode page (the enclosing
-/// NavigationStack must have a `MediaItem` destination).
+/// A card that opens a Plex/Jellyfin detail/series page, or plays directly for other sources
+/// (the enclosing NavigationStack must have a `MediaItem` destination).
 struct OpenItemButton<Label: View>: View {
     let item: MediaItem
     @ViewBuilder let label: () -> Label
     @EnvironmentObject private var library: LibraryStore
 
+    private var opensDetail: Bool {
+        item.isShow || item.source == .plex || item.source == .jellyfin
+    }
+
     var body: some View {
-        if item.isShow {
+        if opensDetail {
             NavigationLink(value: item, label: label).cardButtonStyle()
         } else {
             CardButton(action: { library.play(item) }, label: label)

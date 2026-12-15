@@ -203,6 +203,8 @@ final class E2ETests: XCTestCase {
         let card = firstCard(in: app, timeout: 120)
         attach(app, "plex-library")
         card.tap()
+        let playBtn = app.buttons["detailPlayButton"].firstMatch
+        if playBtn.waitForExistence(timeout: 10) { playBtn.tap() }
         try expectPlayback(app, name: "plex", chipTimeout: 120)
     }
 }
