@@ -30,13 +30,13 @@ struct MediaItem: Identifiable, Hashable, Codable {
     /// URL that AVPlayer can handle (may be a server-side remux/transcode). Falls back to directURL.
     var avPlayerURL: URL?
     var container: String?
-    let videoCodec: String?
-    let audioCodec: String?
-    let audioChannels: Int?
-    let videoRange: String?        // "SDR", "HDR10", "HLG", "Dolby Vision"...
+    var videoCodec: String?
+    var audioCodec: String?
+    var audioChannels: Int?
+    var videoRange: String?        // "SDR", "HDR10", "HLG", "Dolby Vision"...
     let isEpisode: Bool
-    let width: Int?
-    let height: Int?
+    var width: Int?
+    var height: Int?
     /// Detected 3D packing (nil = 2D as far as we can tell). User overrides live in LibraryStore.
     var stereo: StereoFormat?
     /// Stream URLs must be fetched just before playback (YouTube links expire after ~6 h).
@@ -67,8 +67,33 @@ struct MediaItem: Identifiable, Hashable, Codable {
     var httpHeaders: [String: String]? = nil
     /// Nuvio: which addon and release this came from, to fetch a fresh link later.
     var nuvioStream: NuvioStreamRef? = nil
+    /// Release year, for sorting and metadata display.
+    var year: Int? = nil
+    /// Unix timestamp (seconds) when the item was added to the library, for Date Added sorting.
+    var addedAt: Int? = nil
+    /// Community / audience rating (0...10).
+    var rating: Double? = nil
+    /// Genre names for library filtering.
+    var genres: [String]? = nil
+    /// Server-known watched state (nil if unknown).
+    var isWatched: Bool? = nil
 
     var isShow: Bool { showKey != nil }
+
+    /// Returns a copy with a chosen `MediaVersion`'s stream URLs and technical metadata applied.
+    func applying(version v: MediaVersion) -> MediaItem {
+        var copy = self
+        if let u = v.directURL { copy.directURL = u }
+        if let u = v.avPlayerURL { copy.avPlayerURL = u }
+        copy.container = v.container ?? copy.container
+        copy.videoCodec = v.videoCodec ?? copy.videoCodec
+        copy.audioCodec = v.audioCodec ?? copy.audioCodec
+        copy.audioChannels = v.audioChannels ?? copy.audioChannels
+        copy.videoRange = v.videoRange
+        copy.width = v.width ?? copy.width
+        copy.height = v.height ?? copy.height
+        return copy
+    }
 
     var formatBadge: String {
         var parts: [String] = []

@@ -62,9 +62,24 @@ enum AppTab: String, CaseIterable, Identifiable {
     }
 }
 
+/// Top-level alias so both `SubtitlePreferenceMode` and `LibraryStore.SubtitlePreferenceMode` work.
+typealias SubtitlePreferenceMode = LibraryStore.SubtitlePreferenceMode
+
 /// App-wide settings and the merged library from Jellyfin + Plex.
 @MainActor
 final class LibraryStore: ObservableObject {
+    enum SubtitlePreferenceMode: String, CaseIterable, Identifiable, Sendable {
+        case off, forced, always
+        var id: String { rawValue }
+        var label: String {
+            switch self {
+            case .off: return "Off"
+            case .forced: return "Forced only"
+            case .always: return "Always on"
+            }
+        }
+    }
+
     let jellyfin: JellyfinClient
     let plex: PlexClient
     let youtube: YouTubeClient
@@ -87,6 +102,14 @@ final class LibraryStore: ObservableObject {
     @Published var showEpisodes: Bool { didSet { defaults.set(showEpisodes, forKey: "lib.showEpisodes") } }
     @Published var autoplayNext: Bool { didSet { defaults.set(autoplayNext, forKey: "lib.autoplayNext") } }
     @Published var resumePlayback: Bool { didSet { defaults.set(resumePlayback, forKey: "lib.resume") } }
+    @Published var autoOpenCinema: Bool { didSet { defaults.set(autoOpenCinema, forKey: "player.autoOpenCinema") } }
+    /// Set by `play(_:fromStart:openInCinema:)` so the player window opens straight into Cinema.
+    var pendingOpenCinema: Bool = false
+    @Published var preferredAudioLanguage: String { didSet { defaults.set(preferredAudioLanguage, forKey: "player.prefAudioLang") } }
+    @Published var preferredSubtitleLanguage: String { didSet { defaults.set(preferredSubtitleLanguage, forKey: "player.prefSubLang") } }
+    @Published var subtitleMode: SubtitlePreferenceMode { didSet { defaults.set(subtitleMode.rawValue, forKey: "player.subMode") } }
+    /// Ordered video files in the currently opened NAS folder, for autoplay-next.
+    private var nasFolderQueue: [MediaItem] = []
     /// When set, playback pauses at this time (sleep timer).
     @Published var sleepTimerEnd: Date?
     @Published private(set) var recents: [MediaItem] = []
@@ -103,6 +126,10 @@ final class LibraryStore: ObservableObject {
         showEpisodes = defaults.object(forKey: "lib.showEpisodes") as? Bool ?? false
         autoplayNext = defaults.object(forKey: "lib.autoplayNext") as? Bool ?? true
         resumePlayback = defaults.object(forKey: "lib.resume") as? Bool ?? true
+        autoOpenCinema = defaults.object(forKey: "player.autoOpenCinema") as? Bool ?? false
+        preferredAudioLanguage = defaults.string(forKey: "player.prefAudioLang") ?? "en"
+        preferredSubtitleLanguage = defaults.string(forKey: "player.prefSubLang") ?? "en"
+        subtitleMode = SubtitlePreferenceMode(rawValue: defaults.string(forKey: "player.subMode") ?? "") ?? .off
         if let data = defaults.data(forKey: "lib.recents"), let r = try? JSONDecoder().decode([MediaItem].self, from: data) { recents = r }
         // Re-publish when either client changes so views depending on `items` refresh.
         jellyfin.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &cancellables)
@@ -255,17 +282,20 @@ final class LibraryStore: ObservableObject {
     static let watchedThreshold: Double = 0.90
 
     /// Start playing an item. tvOS presents it full screen; visionOS opens the player window
-    /// (RootView watches `playCounter`). Pass `fromStart: true` to ignore resume positions.
-    func play(_ item: MediaItem, fromStart: Bool = false) {
+    /// (RootView watches `playCounter`). Pass `fromStart: true` to ignore resume positions, or
+    /// `openInCinema: true` (visionOS) to launch directly into the immersive Cinema screen.
+    func play(_ item: MediaItem, fromStart: Bool = false, openInCinema: Bool = false) {
         var toPlay = item
         if fromStart {
             clearPosition(for: item)
+            defaults.removeObject(forKey: "watched.\(item.id)")
             toPlay.serverResumeSeconds = nil
         }
         // Make autoplay-next work for an episode started from Continue Watching too.
         if let key = toPlay.parentShowKey, toPlay.source == .plex || toPlay.source == .jellyfin {
             Task { _ = try? await episodes(showKey: key, source: toPlay.source) }
         }
+        pendingOpenCinema = openInCinema
         nowPlaying = toPlay
         playCounter += 1
     }
@@ -301,7 +331,7 @@ final class LibraryStore: ObservableObject {
             // Home failed silently until this re-resolved every time.
             return try await youtube.resolve(item)
         case .nuvio:
-            return try await nuvio.resolve(item)
+            return try await nuvio.resolve(item, preferredSubtitleLanguage: preferredSubtitleLanguage)
         case .nas:
             return nas.resolve(item)
         default:
@@ -364,6 +394,9 @@ final class LibraryStore: ObservableObject {
         // Near the end (>= 90%, end credits) counts as finished: clear so Continue Watching
         // drops the item and the next play starts fresh.
         if validDuration > 0, seconds >= validDuration * Self.watchedThreshold || seconds < 15 {
+            if seconds >= validDuration * Self.watchedThreshold {
+                defaults.set(true, forKey: "watched.\(item.id)")
+            }
             defaults.removeObject(forKey: "pos.\(item.id)")
             defaults.removeObject(forKey: "dur.\(item.id)")
             if hadPos { objectWillChange.send() }
@@ -375,6 +408,11 @@ final class LibraryStore: ObservableObject {
             }
             if !hadPos && clamped > 0 { objectWillChange.send() }
         }
+    }
+
+    /// Whether this device has locally recorded completion (>= 90%) for an item (used for NAS rows).
+    func isWatchedLocally(_ item: MediaItem) -> Bool {
+        defaults.bool(forKey: "watched.\(item.id)")
     }
 
     /// Tell the server where we are (Jellyfin Continue Watching, Plex On Deck).
@@ -397,7 +435,12 @@ final class LibraryStore: ObservableObject {
     /// Mark an item watched or unwatched on Plex / Jellyfin and refresh Continue Watching.
     @discardableResult
     func markWatched(_ item: MediaItem, watched: Bool) async -> Bool {
-        if watched { clearPosition(for: item) }
+        if watched {
+            clearPosition(for: item)
+            defaults.set(true, forKey: "watched.\(item.id)")
+        } else {
+            defaults.removeObject(forKey: "watched.\(item.id)")
+        }
         guard !DemoData.isEnabled else { return true }
         let ok: Bool
         switch item.source {
@@ -477,12 +520,46 @@ final class LibraryStore: ObservableObject {
         }
     }
 
+    func registerNASFolder(_ items: [MediaItem]) {
+        nasFolderQueue = items
+    }
+
     func next(after item: MediaItem) -> MediaItem? {
+        if item.source == .nas {
+            guard let i = nasFolderQueue.firstIndex(of: item), i + 1 < nasFolderQueue.count else { return nil }
+            return nasFolderQueue[i + 1]
+        }
         if item.isEpisode, item.source == .plex { return plex.nextEpisode(after: item) }
         if item.isEpisode, item.source == .jellyfin { return jellyfin.nextEpisode(after: item) }
         let list = items(for: item.source).filter { (showEpisodes || !$0.isEpisode) && !$0.isShow }
         guard let i = list.firstIndex(of: item), i + 1 < list.count else { return nil }
         return list[i + 1]
+    }
+
+    /// Resolve the next episode for a Nuvio series (async because it queries stream addons).
+    func nextNuvioEpisode(after item: MediaItem) async -> MediaItem? {
+        await nuvio.resolveNextEpisode(after: item, preferredSubtitleLanguage: preferredSubtitleLanguage)
+    }
+
+    /// Movies and series featuring the given actor in a Plex or Jellyfin library.
+    func items(featuringActor name: String, source: MediaSource) async -> [MediaItem] {
+        switch source {
+        case .plex: return await plex.items(featuringActor: name)
+        case .jellyfin: return await jellyfin.items(featuringActor: name)
+        default: return []
+        }
+    }
+
+    /// Local in-memory search across a loaded Plex / Jellyfin / YouTube source (for Unified Home Search).
+    func searchLocal(query: String, source: MediaSource) -> [MediaItem] {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return [] }
+        return items(for: source).filter { item in
+            item.title.localizedCaseInsensitiveContains(q)
+                || (item.subtitle?.localizedCaseInsensitiveContains(q) ?? false)
+                || (item.showTitle?.localizedCaseInsensitiveContains(q) ?? false)
+                || (item.genres?.contains { $0.localizedCaseInsensitiveContains(q) } ?? false)
+        }
     }
 
     // MARK: - Projection (VR)

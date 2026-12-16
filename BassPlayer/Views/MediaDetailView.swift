@@ -12,8 +12,23 @@ struct MediaDetailView: View {
     @State private var togglingWatched = false
     @State private var removingContinue = false
     @State private var seasonEpisodes: [MediaItem] = []
+    @State private var selectedVersionID: String? = nil
+    @State private var selectedActor: MediaDetails.CastMember? = nil
 
     private var activeItem: MediaItem { details?.item ?? item }
+
+    private var versions: [MediaVersion] { details?.versions ?? [] }
+
+    private var selectedVersion: MediaVersion? {
+        versions.first { $0.id == selectedVersionID } ?? versions.first
+    }
+
+    private var selectedVersionItem: MediaItem {
+        if let v = selectedVersion {
+            return activeItem.applying(version: v)
+        }
+        return activeItem
+    }
 
     private var resumeSeconds: Double? {
         guard let pos = library.savedPosition(for: activeItem), pos >= 15 else { return nil }
@@ -24,7 +39,7 @@ struct MediaDetailView: View {
     }
 
     private var resolutionLabel: String? {
-        guard let w = activeItem.width, let h = activeItem.height, w > 0, h > 0 else { return nil }
+        guard let w = selectedVersionItem.width, let h = selectedVersionItem.height, w > 0, h > 0 else { return nil }
         if w >= 3500 || h >= 2000 { return "4K" }
         if w >= 1800 || h >= 1000 { return "1080p" }
         if w >= 1200 || h >= 700 { return "720p" }
@@ -68,6 +83,9 @@ struct MediaDetailView: View {
         .task(id: item.id) {
             await loadDetails()
         }
+        .sheet(item: $selectedActor) { actor in
+            ActorFilmographySheet(actor: actor, source: activeItem.source)
+        }
     }
 
     // MARK: - Hero
@@ -110,8 +128,11 @@ struct MediaDetailView: View {
                             .lineLimit(2)
                     }
                     metadataRow
-                    if !activeItem.formatBadge.isEmpty || resolutionLabel != nil {
+                    if !selectedVersionItem.formatBadge.isEmpty || resolutionLabel != nil {
                         techBadgeRow
+                    }
+                    if versions.count > 1 {
+                        versionPicker
                     }
                     actionButtons
                         .padding(.top, 6)
@@ -208,19 +229,42 @@ struct MediaDetailView: View {
     private var techBadgeRow: some View {
         HStack(spacing: 8) {
             if let res = resolutionLabel { badge(res) }
-            if let r = activeItem.videoRange, r.uppercased() != "SDR" { badge(r) }
-            if let vc = activeItem.videoCodec { badge(vc.uppercased()) }
-            if let ac = activeItem.audioCodec {
-                let ch = activeItem.audioChannels.map { $0 == 6 ? " 5.1" : $0 == 8 ? " 7.1" : $0 == 2 ? " 2.0" : " \($0)ch" } ?? ""
+            if let r = selectedVersionItem.videoRange, r.uppercased() != "SDR" { badge(r) }
+            if let vc = selectedVersionItem.videoCodec { badge(vc.uppercased()) }
+            if let ac = selectedVersionItem.audioCodec {
+                let ch = selectedVersionItem.audioChannels.map { $0 == 6 ? " 5.1" : $0 == 8 ? " 7.1" : $0 == 2 ? " 2.0" : " \($0)ch" } ?? ""
                 badge("\(ac.uppercased())\(ch)")
             }
-            if let st = activeItem.stereo {
+            if let st = selectedVersionItem.stereo {
                 badge(st.label.replacingOccurrences(of: "3D · ", with: "3D "))
             }
             if details?.markers.contains(where: { $0.kind == .intro }) == true {
                 badge("Intro Skip")
             }
         }
+    }
+
+    private var versionPicker: some View {
+        Menu {
+            ForEach(versions) { v in
+                Button {
+                    selectedVersionID = v.id
+                } label: {
+                    if v.id == selectedVersion?.id {
+                        Label(v.label, systemImage: "checkmark")
+                    } else {
+                        Text(v.label)
+                    }
+                }
+            }
+        } label: {
+            Label("Version: \(selectedVersion?.label ?? "")", systemImage: "film.stack")
+                .font(.subheadline.weight(.medium))
+        }
+        .buttonStyle(.bordered)
+        #if !os(tvOS)
+        .controlSize(.small)
+        #endif
     }
 
     private func badge(_ text: String) -> some View {
@@ -234,7 +278,7 @@ struct MediaDetailView: View {
     private var actionButtons: some View {
         HStack(spacing: 12) {
             Button {
-                library.play(activeItem)
+                library.play(selectedVersionItem)
             } label: {
                 if let sec = resumeSeconds {
                     Label("Resume (\(Self.formatTime(sec)))", systemImage: "play.fill")
@@ -245,9 +289,19 @@ struct MediaDetailView: View {
             .buttonStyle(.borderedProminent)
             .accessibilityIdentifier("detailPlayButton")
 
+            #if os(visionOS)
+            Button {
+                library.play(selectedVersionItem, openInCinema: true)
+            } label: {
+                Label("Cinema", systemImage: "rectangle.inset.filled.on.rectangle")
+            }
+            .buttonStyle(.bordered)
+            .accessibilityIdentifier("detailCinemaButton")
+            #endif
+
             if resumeSeconds != nil {
                 Button {
-                    library.play(activeItem, fromStart: true)
+                    library.play(selectedVersionItem, fromStart: true)
                 } label: {
                     Label("Play from start", systemImage: "gobackward")
                 }
@@ -321,21 +375,26 @@ struct MediaDetailView: View {
             ScrollView(.horizontal) {
                 LazyHStack(alignment: .top, spacing: 18) {
                     ForEach(cast) { person in
-                        VStack(spacing: 6) {
-                            CastAvatar(url: person.thumbURL, name: person.name)
-                            Text(person.name)
-                                .font(.caption.weight(.semibold))
-                                .lineLimit(2)
-                                .multilineTextAlignment(.center)
-                            if let role = person.role, !role.isEmpty {
-                                Text(role)
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
+                        Button {
+                            selectedActor = person
+                        } label: {
+                            VStack(spacing: 6) {
+                                CastAvatar(url: person.thumbURL, name: person.name)
+                                Text(person.name)
+                                    .font(.caption.weight(.semibold))
                                     .lineLimit(2)
                                     .multilineTextAlignment(.center)
+                                if let role = person.role, !role.isEmpty {
+                                    Text(role)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(2)
+                                        .multilineTextAlignment(.center)
+                                }
                             }
+                            .frame(width: 110)
                         }
-                        .frame(width: 110)
+                        .cardButtonStyle()
                     }
                 }
                 .padding(.vertical, 4)
@@ -383,6 +442,7 @@ struct MediaDetailView: View {
 
     private func loadDetails() async {
         loadingDetails = true
+        selectedVersionID = nil
         defer { loadingDetails = false }
         async let fetchedDetails = library.details(for: item)
         async let fetchedEpisodes: [MediaItem] = {
@@ -454,5 +514,71 @@ private struct CastAvatar: View {
 
     private var initials: String {
         name.split(separator: " ").prefix(2).compactMap { $0.first.map(String.init) }.joined().uppercased()
+    }
+}
+
+/// Movies and series in the user's Plex / Jellyfin library featuring a tapped cast member.
+private struct ActorFilmographySheet: View {
+    let actor: MediaDetails.CastMember
+    let source: MediaSource
+    @EnvironmentObject private var library: LibraryStore
+    @Environment(\.dismiss) private var dismiss
+    @State private var items: [MediaItem] = []
+    @State private var loading = true
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if loading {
+                    ProgressView("Searching \(source.label)…")
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if items.isEmpty {
+                    ContentUnavailableView {
+                        Label("No other titles found", systemImage: "person.fill")
+                    } description: {
+                        Text("No movies or series featuring \(actor.name) were found in \(source.label).")
+                    }
+                } else {
+                    ScrollView {
+                        LazyVGrid(columns: Metrics.posterColumns, alignment: .leading, spacing: Metrics.spacing) {
+                            ForEach(items) { film in
+                                OpenItemButton(item: film) {
+                                    PosterCard(item: film, progress: library.displayProgress(for: film))
+                                }
+                                .contextMenu {
+                                    if !film.isShow {
+                                        Button {
+                                            dismiss()
+                                            library.play(film)
+                                        } label: {
+                                            Label("Play now", systemImage: "play.fill")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        .padding(Metrics.pagePadding)
+                    }
+                }
+            }
+            .navigationTitle(actor.name)
+            .navigationDestination(for: MediaItem.self) { film in
+                if film.isShow {
+                    ShowEpisodesView(show: film)
+                } else {
+                    MediaDetailView(item: film)
+                }
+            }
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+            .task(id: actor.id) {
+                loading = true
+                items = await library.items(featuringActor: actor.name, source: source)
+                loading = false
+            }
+        }
     }
 }

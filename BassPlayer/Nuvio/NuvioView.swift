@@ -249,6 +249,102 @@ struct NuvioStreamsList: View {
     @State private var resolving: UUID?
     @State private var failure: (id: UUID, text: String)?
     @State private var resolveTask: Task<Void, Never>?
+    @State private var filter: StreamFilter = .all
+    @State private var sort: StreamSort = .addonOrder
+
+    enum StreamFilter: String, CaseIterable, Identifiable {
+        case all = "All"
+        case uhd = "4K"
+        case fhd = "1080p"
+        case hdr = "HDR / DV"
+        case direct = "Direct / Cached"
+        var id: String { rawValue }
+    }
+
+    enum StreamSort: String, CaseIterable, Identifiable {
+        case addonOrder = "Addon order"
+        case quality = "Quality"
+        case size = "Size"
+        var id: String { rawValue }
+    }
+
+    private static let sizeRegex = try? NSRegularExpression(pattern: #"(\d+(?:[.,]\d+)?)\s*(tb|gb|gib|mb|mib)\b"#, options: .caseInsensitive)
+    private static let hdrRegex = try? NSRegularExpression(pattern: #"\b(dv|dovi|dolby\s*vision|hdr10\+?|hdr)\b"#, options: .caseInsensitive)
+
+    private static func streamText(_ s: NuvioStream) -> String {
+        s.headline + " " + (s.detail ?? "")
+    }
+
+    private static func resolutionRank(_ s: NuvioStream) -> Int {
+        let t = streamText(s).lowercased()
+        if t.contains("2160p") || t.contains("4k") || t.contains("uhd") { return 2160 }
+        if t.contains("1440p") { return 1440 }
+        if t.contains("1080p") || t.contains("fhd") { return 1080 }
+        if t.contains("720p") { return 720 }
+        if t.contains("480p") { return 480 }
+        return 0
+    }
+
+    private static func isHDRorDV(_ s: NuvioStream) -> Bool {
+        let t = streamText(s)
+        guard let re = hdrRegex else { return false }
+        return re.firstMatch(in: t, range: NSRange(t.startIndex..., in: t)) != nil
+    }
+
+    private static func isDirectOrCached(_ s: NuvioStream) -> Bool {
+        if s.isPlayable { return true }
+        let t = streamText(s).lowercased()
+        return t.contains("⚡") || t.contains("[rd+]") || t.contains("[tb+]")
+            || t.contains("[pm+]") || t.contains("[ad+]") || t.contains("cached") || t.contains("instant")
+    }
+
+    private static func parsedSizeMB(_ s: NuvioStream) -> Double {
+        let t = streamText(s)
+        guard let re = sizeRegex,
+              let match = re.firstMatch(in: t, range: NSRange(t.startIndex..., in: t)),
+              let numRange = Range(match.range(at: 1), in: t),
+              let unitRange = Range(match.range(at: 2), in: t) else { return 0 }
+        let rawNum = String(t[numRange]).replacingOccurrences(of: ",", with: ".")
+        guard let value = Double(rawNum) else { return 0 }
+        switch t[unitRange].lowercased() {
+        case "tb": return value * 1_048_576
+        case "gb", "gib": return value * 1024
+        default: return value
+        }
+    }
+
+    private func matchesFilter(_ s: NuvioStream) -> Bool {
+        switch filter {
+        case .all: return true
+        case .uhd: return Self.resolutionRank(s) >= 2160
+        case .fhd: return Self.resolutionRank(s) == 1080
+        case .hdr: return Self.isHDRorDV(s)
+        case .direct: return Self.isDirectOrCached(s)
+        }
+    }
+
+    private func sortedStreams(_ list: [NuvioStream]) -> [NuvioStream] {
+        switch sort {
+        case .addonOrder:
+            return list
+        case .quality:
+            return list.sorted { a, b in
+                let ra = Self.resolutionRank(a), rb = Self.resolutionRank(b)
+                if ra != rb { return ra > rb }
+                let ha = Self.isHDRorDV(a) ? 1 : 0, hb = Self.isHDRorDV(b) ? 1 : 0
+                if ha != hb { return ha > hb }
+                let da = Self.isDirectOrCached(a) ? 1 : 0, db = Self.isDirectOrCached(b) ? 1 : 0
+                if da != db { return da > db }
+                return Self.parsedSizeMB(a) > Self.parsedSizeMB(b)
+            }
+        case .size:
+            return list.sorted { a, b in
+                let sa = Self.parsedSizeMB(a), sb = Self.parsedSizeMB(b)
+                if sa != sb { return sa > sb }
+                return Self.resolutionRank(a) > Self.resolutionRank(b)
+            }
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
@@ -257,17 +353,37 @@ struct NuvioStreamsList: View {
                 return "\(n) playable"
             })
             if let groups {
+                let totalCount = groups.reduce(0) { $0 + $1.streams.count }
+                if totalCount > 0 {
+                    filterAndSortBar
+                }
                 if groups.allSatisfy({ $0.streams.isEmpty }) {
                     Text(nuvio.hasStreamAddon ? "No addon found a stream for this." : "No stream addon installed yet — add one under Addons.")
                         .foregroundStyle(.secondary)
-                }
-                ForEach(groups) { g in
-                    if !g.streams.isEmpty || g.error != nil {
-                        VStack(alignment: .leading, spacing: 10) {
-                            Text(g.addonName).font(.title3.weight(.semibold))
-                            if let e = g.error { Text(e).font(.caption).foregroundStyle(.secondary) }
-                            ForEach(g.streams) { row($0) }
+                } else if sort == .addonOrder {
+                    let filteredGroups = groups.map { g in
+                        NuvioStreamGroup(addonName: g.addonName, addonBase: g.addonBase,
+                                         streams: g.streams.filter(matchesFilter), error: g.error)
+                    }
+                    if filteredGroups.allSatisfy({ $0.streams.isEmpty }) {
+                        emptyFilterView
+                    } else {
+                        ForEach(filteredGroups) { g in
+                            if !g.streams.isEmpty || g.error != nil {
+                                VStack(alignment: .leading, spacing: 10) {
+                                    Text(g.addonName).font(.title3.weight(.semibold))
+                                    if let e = g.error { Text(e).font(.caption).foregroundStyle(.secondary) }
+                                    ForEach(g.streams) { row($0, showAddonName: false) }
+                                }
+                            }
                         }
+                    }
+                } else {
+                    let allFiltered = sortedStreams(groups.flatMap(\.streams).filter(matchesFilter))
+                    if allFiltered.isEmpty {
+                        emptyFilterView
+                    } else {
+                        ForEach(allFiltered) { row($0, showAddonName: groups.count > 1) }
                     }
                 }
             } else {
@@ -284,7 +400,49 @@ struct NuvioStreamsList: View {
         }
     }
 
-    private func row(_ s: NuvioStream) -> some View {
+    private var filterAndSortBar: some View {
+        HStack(spacing: 12) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(StreamFilter.allCases) { f in
+                        Button {
+                            filter = f
+                        } label: {
+                            Text(f.rawValue)
+                                .font(.caption.weight(.semibold))
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(filter == f ? Color.accentColor : Color.secondary)
+                        #if !os(tvOS)
+                        .controlSize(.small)
+                        #endif
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+            Picker("Sort", selection: $sort) {
+                ForEach(StreamSort.allCases) { Text($0.rawValue).tag($0) }
+            }
+            #if !os(tvOS)
+            .pickerStyle(.menu)
+            .controlSize(.small)
+            #endif
+            .fixedSize()
+        }
+    }
+
+    private var emptyFilterView: some View {
+        HStack(spacing: 12) {
+            Text("No streams match “\(filter.rawValue)”.").foregroundStyle(.secondary)
+            Button("Show all") { filter = .all }
+                .buttonStyle(.bordered)
+                #if !os(tvOS)
+                .controlSize(.small)
+                #endif
+        }
+    }
+
+    private func row(_ s: NuvioStream, showAddonName: Bool) -> some View {
         let playable = nuvio.canPlay(s)
         return CardButton(action: { play(s) }) {
             HStack(alignment: .top, spacing: 14) {
@@ -296,7 +454,16 @@ struct NuvioStreamsList: View {
                         .foregroundStyle(playable ? Color.accentColor : .secondary)
                 }
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(s.headline).font(.callout.weight(.semibold)).lineLimit(2)
+                    HStack(spacing: 8) {
+                        Text(s.headline).font(.callout.weight(.semibold)).lineLimit(2)
+                        if showAddonName {
+                            Text(s.addonName)
+                                .font(.caption2.weight(.medium))
+                                .padding(.horizontal, 6).padding(.vertical, 2)
+                                .background(.ultraThinMaterial, in: Capsule())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                     if let d = s.detail { Text(d).font(.caption).foregroundStyle(.secondary).lineLimit(5) }
                     if s.isTorrent {
                         Text(nuvio.debrid.isConfigured
@@ -326,7 +493,8 @@ struct NuvioStreamsList: View {
         resolveTask = Task {
             defer { if resolving == s.id { resolving = nil } }
             do {
-                let item = try await nuvio.prepareItem(meta: meta, video: video, stream: s)
+                let item = try await nuvio.prepareItem(meta: meta, video: video, stream: s,
+                                                       preferredSubtitleLanguage: library.preferredSubtitleLanguage)
                 guard !Task.isCancelled else { return }
                 library.play(item)
             } catch is CancellationError {

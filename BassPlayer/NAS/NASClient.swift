@@ -20,18 +20,29 @@ struct NASShare: Identifiable, Codable, Hashable {
     // Password lives in the Keychain under `id`.
 }
 
+struct PinnedNASFolder: Identifiable, Codable, Hashable {
+    let id: String
+    let shareID: UUID
+    let shareName: String
+    let path: String
+    let title: String
+}
+
 struct NASEntry: Identifiable, Hashable {
     let name: String
     let isDirectory: Bool
     let size: Int64
     /// Path relative to the share root, components joined by "/".
     let path: String
+    var modifiedDate: Date? = nil
     var id: String { path }
 
     static let videoExtensions: Set<String> = [
         "mkv", "mp4", "m4v", "mov", "avi", "ts", "m2ts", "mts", "mpg", "mpeg", "wmv", "webm", "flv", "vob", "iso", "ssif", "mk3d", "3gp", "rmvb", "ogv",
     ]
+    static let subtitleExtensions: Set<String> = ["srt", "ass", "ssa", "vtt"]
     var isVideo: Bool { !isDirectory && Self.videoExtensions.contains((name as NSString).pathExtension.lowercased()) }
+    var isSubtitle: Bool { !isDirectory && Self.subtitleExtensions.contains((name as NSString).pathExtension.lowercased()) }
 }
 
 /// Browses saved shares and turns files into playable `MediaItem`s.
@@ -39,6 +50,7 @@ struct NASEntry: Identifiable, Hashable {
 final class NASClient: ObservableObject {
     private let defaults = UserDefaults.standard
     @Published private(set) var shares: [NASShare] { didSet { save() } }
+    @Published private(set) var pinnedFolders: [PinnedNASFolder] { didSet { savePinnedFolders() } }
     @Published var errorMessage: String?
 
     init() {
@@ -47,6 +59,12 @@ final class NASClient: ObservableObject {
             shares = decoded
         } else {
             shares = []
+        }
+        if let data = UserDefaults.standard.data(forKey: "nas.pinnedFolders"),
+           let decoded = try? JSONDecoder().decode([PinnedNASFolder].self, from: data) {
+            pinnedFolders = decoded
+        } else {
+            pinnedFolders = []
         }
         publishToBridge()
         if shares.isEmpty, let host = ProcessInfo.processInfo.environment["BASSPLAYER_E2E_NAS_HOST"], !host.isEmpty {
@@ -64,6 +82,37 @@ final class NASClient: ObservableObject {
         if let data = try? JSONEncoder().encode(shares) { defaults.set(data, forKey: "nas.shares") }
     }
 
+    private func savePinnedFolders() {
+        if let data = try? JSONEncoder().encode(pinnedFolders) { defaults.set(data, forKey: "nas.pinnedFolders") }
+    }
+
+    // MARK: - Pinned favorite folders
+
+    private static func pinnedID(shareID: UUID, path: String) -> String {
+        "\(shareID.uuidString):\(path)"
+    }
+
+    func isPinned(share: NASShare, path: String) -> Bool {
+        let pid = Self.pinnedID(shareID: share.id, path: path)
+        return pinnedFolders.contains { $0.id == pid }
+    }
+
+    func pinFolder(share: NASShare, path: String, title: String? = nil) {
+        let pid = Self.pinnedID(shareID: share.id, path: path)
+        guard !pinnedFolders.contains(where: { $0.id == pid }) else { return }
+        let label = title ?? (path.isEmpty ? share.name : (path as NSString).lastPathComponent)
+        pinnedFolders.append(PinnedNASFolder(id: pid, shareID: share.id, shareName: share.name, path: path, title: label))
+    }
+
+    func unpinFolder(share: NASShare, path: String) {
+        let pid = Self.pinnedID(shareID: share.id, path: path)
+        pinnedFolders.removeAll { $0.id == pid }
+    }
+
+    func unpinFolder(_ folder: PinnedNASFolder) {
+        pinnedFolders.removeAll { $0.id == folder.id }
+    }
+
     // MARK: - Shares
 
     func add(_ share: NASShare, password: String) {
@@ -74,11 +123,16 @@ final class NASClient: ObservableObject {
     func update(_ share: NASShare, password: String?) {
         if let password { Keychain.set(password, for: share.id.uuidString) }
         if let i = shares.firstIndex(where: { $0.id == share.id }) { shares[i] = share }
+        pinnedFolders = pinnedFolders.map { folder in
+            guard folder.shareID == share.id else { return folder }
+            return PinnedNASFolder(id: folder.id, shareID: folder.shareID, shareName: share.name, path: folder.path, title: folder.title)
+        }
     }
 
     func remove(_ share: NASShare) {
         Keychain.delete(share.id.uuidString)
         shares.removeAll { $0.id == share.id }
+        pinnedFolders.removeAll { $0.shareID == share.id }
     }
 
     func password(for share: NASShare) -> String { Keychain.get(share.id.uuidString) ?? "" }
@@ -94,17 +148,40 @@ final class NASClient: ObservableObject {
         }
     }
 
-    /// Playable item for a file. SMB files come through the loopback bridge, so both backends
-    /// can open them; WebDAV with basic auth still needs FFmpeg.
-    func mediaItem(share: NASShare, entry: NASEntry) -> MediaItem {
-        let url: URL?
-        var headers: [String: String]? = nil
+    /// URL for any file (video or sidecar subtitle) on a share.
+    func fileURL(share: NASShare, entry: NASEntry) -> URL? {
         switch share.kind {
         case .smb:
-            url = SMBBridge.shared.url(shareID: share.id, path: entry.path)
+            return SMBBridge.shared.url(shareID: share.id, path: entry.path)
         case .webdav:
+            return WebDAVLister(share: share, password: password(for: share)).fileURL(path: entry.path)
+        }
+    }
+
+    /// Matching sidecar subtitle files (.srt/.ass/.ssa/.vtt) in the same folder as `entry`.
+    func sidecarSubtitles(for entry: NASEntry, in folderEntries: [NASEntry], share: NASShare) -> [URL] {
+        let videoStem = (entry.name as NSString).deletingPathExtension.lowercased()
+        guard !videoStem.isEmpty else { return [] }
+        let matched = folderEntries.filter { candidate in
+            guard candidate.isSubtitle else { return false }
+            let subStem = (candidate.name as NSString).deletingPathExtension.lowercased()
+            if subStem == videoStem { return true }
+            if subStem.hasPrefix(videoStem), subStem.count > videoStem.count {
+                let nextChar = subStem[subStem.index(subStem.startIndex, offsetBy: videoStem.count)]
+                return nextChar == "." || nextChar == "_" || nextChar == "-" || nextChar == " "
+            }
+            return false
+        }
+        return matched.compactMap { fileURL(share: share, entry: $0) }
+    }
+
+    /// Playable item for a file. SMB files come through the loopback bridge, so both backends
+    /// can open them; WebDAV with basic auth still needs FFmpeg.
+    func mediaItem(share: NASShare, entry: NASEntry, folderEntries: [NASEntry] = []) -> MediaItem {
+        let url = fileURL(share: share, entry: entry)
+        var headers: [String: String]? = nil
+        if share.kind == .webdav {
             let lister = WebDAVLister(share: share, password: password(for: share))
-            url = lister.fileURL(path: entry.path)
             if let auth = lister.authHeader() { headers = ["Authorization": auth] }
         }
         let title = (entry.name as NSString).deletingPathExtension
@@ -121,6 +198,9 @@ final class NASClient: ObservableObject {
         mi.httpHeaders = headers
         mi.projection = ScreenProjection.detect(name: entry.name, path: entry.path)
         if mi.projection != nil, mi.stereo == nil { mi.stereo = ScreenProjection.detectStereoForVR(name: entry.name, path: entry.path) }
+        if !folderEntries.isEmpty {
+            mi.subtitleURLs = sidecarSubtitles(for: entry, in: folderEntries, share: share)
+        }
         return mi
     }
 
@@ -140,6 +220,15 @@ final class NASClient: ObservableObject {
             out.directURL = url
             out.avPlayerURL = url
             out.httpHeaders = nil
+            // Re-mint loopback URLs for any sidecar subtitles too (port/token change per launch).
+            let marker = "/\(share.id.uuidString)/"
+            out.subtitleURLs = out.subtitleURLs.compactMap { subURL in
+                if let range = subURL.path.range(of: marker) {
+                    let relPath = String(subURL.path[range.upperBound...])
+                    return SMBBridge.shared.url(shareID: share.id, path: relPath)
+                }
+                return subURL
+            }
         case .webdav:
             let lister = WebDAVLister(share: share, password: password(for: share))
             out.directURL = lister.fileURL(path: path)
@@ -208,7 +297,7 @@ struct WebDAVLister {
         req.setValue("application/xml", forHTTPHeaderField: "Content-Type")
         if let a = authHeader() { req.setValue(a, forHTTPHeaderField: "Authorization") }
         req.httpBody = Data("""
-        <?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getcontentlength/></d:prop></d:propfind>
+        <?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getcontentlength/><d:getlastmodified/></d:prop></d:propfind>
         """.utf8)
         let (data, resp) = try await URLSession.shared.data(for: req)
         let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
@@ -269,7 +358,7 @@ struct WebDAVLister {
             let path = join(dirPath, name)
             guard !seen.contains(path) else { continue }
             seen.insert(path)
-            out.append(NASEntry(name: name, isDirectory: r.isCollection, size: r.size, path: path))
+            out.append(NASEntry(name: name, isDirectory: r.isCollection, size: r.size, path: path, modifiedDate: r.modifiedDate))
         }
         return out.sorted {
             if $0.isDirectory != $1.isDirectory { return $0.isDirectory }
@@ -297,11 +386,20 @@ struct WebDAVLister {
 }
 
 private final class PropfindParser: NSObject, XMLParserDelegate {
-    struct Response { var href = ""; var isCollection = false; var size: Int64 = 0 }
+    struct Response { var href = ""; var isCollection = false; var size: Int64 = 0; var modifiedDate: Date? = nil }
     var responses: [Response] = []
     private var current: Response?
     private var text = ""
     private var inResourceType = false
+
+    private static let rfc1123: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = TimeZone(secondsFromGMT: 0)
+        f.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
+        return f
+    }()
+    private static let iso8601 = ISO8601DateFormatter()
 
     func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?, qualifiedName: String?, attributes: [String: String]) {
         let name = elementName.split(separator: ":").last.map(String.init) ?? elementName
@@ -321,6 +419,9 @@ private final class PropfindParser: NSObject, XMLParserDelegate {
         switch name.lowercased() {
         case "href": current?.href = text.trimmingCharacters(in: .whitespacesAndNewlines)
         case "getcontentlength": current?.size = Int64(text.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+        case "getlastmodified":
+            let raw = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            current?.modifiedDate = Self.rfc1123.date(from: raw) ?? Self.iso8601.date(from: raw)
         case "resourcetype": inResourceType = false
         case "response": if let c = current { responses.append(c) }; current = nil
         default: break

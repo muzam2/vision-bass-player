@@ -185,6 +185,7 @@ final class NuvioClient: ObservableObject {
     }()
     private var rowsLoadedAt: Date?
     private var rowsGeneration = 0
+    private var metaCache: [String: NuvioMeta] = [:]
 
     init() {
         var hadSaved = false
@@ -215,8 +216,11 @@ final class NuvioClient: ObservableObject {
     /// Direct links always; torrents once a debrid service is set up.
     func canPlay(_ s: NuvioStream) -> Bool { s.isPlayable || (s.isTorrent && debrid.isConfigured) }
 
-    /// The player item for a stream, asking the debrid service for a link first if it's a torrent.
-    func prepareItem(meta: NuvioMeta, video: NuvioVideo?, stream: NuvioStream) async throws -> MediaItem {
+    /// The player item for a stream, asking the debrid service for a link first if it's a torrent,
+    /// and attaching subtitles from any installed Stremio subtitle addons.
+    func prepareItem(meta: NuvioMeta, video: NuvioVideo?, stream: NuvioStream, preferredSubtitleLanguage: String? = nil) async throws -> MediaItem {
+        metaCache[meta.id] = meta
+        async let addonSubtitles = fetchSubtitles(type: meta.type, id: meta.id, videoId: video?.id, preferredLanguage: preferredSubtitleLanguage)
         var s = stream
         if s.url == nil {
             guard let hash = s.infoHash else { throw DebridError.failed("This stream can't play in Bass Player.") }
@@ -228,6 +232,10 @@ final class NuvioClient: ObservableObject {
             s.url = r.url
             s.filename = r.filename ?? s.filename
             DiagLog.log("debrid: \(provider.label) gave a link for \(meta.name)", "nuvio")
+        }
+        let fetchedSubs = await addonSubtitles
+        if !fetchedSubs.isEmpty {
+            s.subtitles = Self.mergeURLs(s.subtitles, fetchedSubs)
         }
         return item(for: meta, video: video, stream: s)
     }
@@ -354,6 +362,7 @@ final class NuvioClient: ObservableObject {
                 guard let url = URL(string: "\(addon.base)/meta/\(Self.enc(ref.type))/\(Self.enc(ref.id)).json") else { continue }
                 let json = try await fetchJSON(url)
                 if let m = json["meta"] as? [String: Any], let meta = Self.parseMeta(m, fallbackType: ref.type) {
+                    metaCache[meta.id] = meta
                     return meta
                 }
             } catch { lastError = error }
@@ -389,6 +398,155 @@ final class NuvioClient: ObservableObject {
         guard let url = URL(string: "\(addon.base)/stream/\(Self.enc(type))/\(Self.enc(videoId)).json") else { return [] }
         let json = try await fetchJSON(url, timeout: 30)
         return ((json["streams"] as? [[String: Any]]) ?? []).map { Self.parseStream($0, addon: addon) }
+    }
+
+    // MARK: - Subtitle addons
+
+    /// Query every installed addon supporting the `subtitles` resource, prioritizing the user's
+    /// preferred language and returning deduplicated HTTP(S) subtitle URLs.
+    func fetchSubtitles(type: String, id: String, videoId: String?, preferredLanguage: String? = nil) async -> [URL] {
+        let targetId = videoId ?? id
+        let candidates = addons.filter { $0.supports("subtitles", type: type, id: targetId) }
+        guard !candidates.isEmpty else { return [] }
+        let prefLang = (preferredLanguage ?? defaults.string(forKey: "player.prefSubLang") ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        struct SubEntry: Sendable {
+            let url: URL
+            let lang: String
+        }
+
+        var collected: [Int: [SubEntry]] = [:]
+        await withTaskGroup(of: (Int, [SubEntry]).self) { group in
+            for (i, addon) in candidates.enumerated() {
+                group.addTask { [weak self] in
+                    guard let self,
+                          let url = URL(string: "\(addon.base)/subtitles/\(Self.enc(type))/\(Self.enc(targetId)).json") else {
+                        return (i, [])
+                    }
+                    guard let json = try? await self.fetchJSON(url, timeout: 8) else { return (i, []) }
+                    let rawList = json["subtitles"] as? [[String: Any]] ?? []
+                    let parsed: [SubEntry] = rawList.compactMap { entry in
+                        guard let rawURL = entry["url"] as? String,
+                              let subURL = URL(string: rawURL),
+                              let scheme = subURL.scheme?.lowercased(),
+                              scheme == "http" || scheme == "https" else { return nil }
+                        let lang = (entry["lang"] as? String ?? "").lowercased()
+                        return SubEntry(url: subURL, lang: lang)
+                    }
+                    return (i, parsed)
+                }
+            }
+            for await (i, list) in group { collected[i] = list }
+        }
+
+        let ordered = collected.keys.sorted().flatMap { collected[$0] ?? [] }
+        var preferred: [URL] = []
+        var others: [URL] = []
+        for entry in ordered {
+            if !prefLang.isEmpty, Self.languageMatches(entry.lang, preferred: prefLang) {
+                preferred.append(entry.url)
+            } else {
+                others.append(entry.url)
+            }
+        }
+        return Self.mergeURLs(preferred, others)
+    }
+
+    nonisolated private static func mergeURLs(_ first: [URL], _ second: [URL]) -> [URL] {
+        var seen = Set<String>()
+        var out: [URL] = []
+        for u in first + second {
+            if seen.insert(u.absoluteString).inserted { out.append(u) }
+        }
+        return out
+    }
+
+    nonisolated private static func languageMatches(_ candidate: String, preferred: String) -> Bool {
+        let c = candidate.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        let p = preferred.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !c.isEmpty, !p.isEmpty else { return false }
+        if c == p || c.hasPrefix(p + "-") || c.hasPrefix(p + "_") { return true }
+        let aliases: [String: Set<String>] = [
+            "en": ["en", "eng", "english"],
+            "es": ["es", "spa", "spanish"],
+            "fr": ["fr", "fre", "fra", "french"],
+            "de": ["de", "ger", "deu", "german"],
+            "it": ["it", "ita", "italian"],
+            "pt": ["pt", "por", "portuguese", "pob"],
+            "ja": ["ja", "jpn", "japanese"],
+            "ko": ["ko", "kor", "korean"],
+            "zh": ["zh", "chi", "zho", "chinese"],
+            "ru": ["ru", "rus", "russian"],
+            "ar": ["ar", "ara", "arabic"],
+            "hi": ["hi", "hin", "hindi"],
+            "nl": ["nl", "dut", "nld", "dutch"],
+            "pl": ["pl", "pol", "polish"],
+            "sv": ["sv", "swe", "swedish"],
+            "tr": ["tr", "tur", "turkish"],
+        ]
+        if let group = aliases[p] ?? aliases.values.first(where: { $0.contains(p) }) {
+            let base = c.split(whereSeparator: { $0 == "-" || $0 == "_" }).first.map(String.init) ?? c
+            return group.contains(c) || group.contains(base)
+        }
+        return false
+    }
+
+    nonisolated private static func baseMetaId(from videoId: String) -> String {
+        let parts = videoId.split(separator: ":", omittingEmptySubsequences: false)
+        if parts.count >= 3, Int(parts[parts.count - 1]) != nil, Int(parts[parts.count - 2]) != nil {
+            return parts.dropLast(2).joined(separator: ":")
+        }
+        return videoId
+    }
+
+    // MARK: - Next episode (bingeGroup autoplay)
+
+    /// Resolve the next episode in a Nuvio series, preferring the same `bingeGroup` stream.
+    func resolveNextEpisode(after item: MediaItem, preferredSubtitleLanguage: String? = nil) async -> MediaItem? {
+        guard item.source == .nuvio, let ref = item.nuvioStream else { return nil }
+        let metaId = Self.baseMetaId(from: ref.videoId)
+        let resolvedMeta: NuvioMeta?
+        if let cached = metaCache[metaId] {
+            resolvedMeta = cached
+        } else {
+            resolvedMeta = try? await meta(NuvioRef(type: ref.type, id: metaId, name: item.showTitle ?? item.title, poster: item.posterURL))
+        }
+        guard let meta = resolvedMeta, !meta.videos.isEmpty else { return nil }
+
+        let ordered = meta.videos
+            .filter { $0.season != nil && $0.episode != nil }
+            .sorted { a, b in
+                let sa = (a.season ?? 0) == 0 ? Int.max : (a.season ?? 0)
+                let sb = (b.season ?? 0) == 0 ? Int.max : (b.season ?? 0)
+                if sa != sb { return sa < sb }
+                return (a.episode ?? 0) < (b.episode ?? 0)
+            }
+        let currentIndex = ordered.firstIndex(where: { $0.id == ref.videoId })
+            ?? ordered.firstIndex(where: { $0.season == item.season && $0.episode == item.episodeNumber })
+        guard let idx = currentIndex, idx + 1 < ordered.count else { return nil }
+        let nextVideo = ordered[idx + 1]
+
+        let groups = await streams(type: meta.type, videoId: nextVideo.id)
+        let playable = groups.flatMap(\.streams).filter { canPlay($0) }
+        guard !playable.isEmpty else { return nil }
+
+        let chosen: NuvioStream
+        if let bg = ref.bingeGroup, !bg.isEmpty,
+           let match = playable.first(where: { $0.bingeGroup == bg && $0.isPlayable })
+                ?? playable.first(where: { $0.bingeGroup == bg }) {
+            chosen = match
+        } else if let directSameAddon = playable.first(where: {
+            $0.isPlayable && ((ref.addonID != nil && $0.addonID == ref.addonID) || (!ref.addonBase.isEmpty && $0.addonBase == ref.addonBase))
+        }) {
+            chosen = directSameAddon
+        } else if let direct = playable.first(where: \.isPlayable) {
+            chosen = direct
+        } else {
+            chosen = playable[0]
+        }
+
+        return try? await prepareItem(meta: meta, video: nextVideo, stream: chosen, preferredSubtitleLanguage: preferredSubtitleLanguage)
     }
 
     // MARK: - Playing
@@ -468,12 +626,13 @@ final class NuvioClient: ObservableObject {
     /// Debrid and similar links expire: before playing from Continue Watching, ask the same
     /// addon again and take the same release (binge group, else file name), else the first link.
     /// Recently resolved items (< 5 min) skip re-resolution to avoid duplicate debrid calls.
-    func resolve(_ item: MediaItem) async throws -> MediaItem {
+    func resolve(_ item: MediaItem, preferredSubtitleLanguage: String? = nil) async throws -> MediaItem {
         if item.directURL != nil, let t = item.nuvioStream?.resolvedAt, Date().timeIntervalSince(t) < 300 {
             return item
         }
         if let ref = item.nuvioStream, let hash = ref.infoHash {
             guard debrid.isConfigured, let provider = debrid.provider else { throw DebridError.notConfigured }
+            async let addonSubtitles = fetchSubtitles(type: ref.type, id: Self.baseMetaId(from: ref.videoId), videoId: ref.videoId, preferredLanguage: preferredSubtitleLanguage)
             let r = try await DebridResolver.resolve(
                 .init(infoHash: hash, trackers: ref.trackers ?? [], fileIdx: ref.fileIdx, filename: ref.filename,
                       season: item.season, episode: item.episodeNumber),
@@ -482,15 +641,23 @@ final class NuvioClient: ObservableObject {
             out.directURL = r.url
             out.avPlayerURL = r.url
             out.nuvioStream?.resolvedAt = Date()
+            let fetchedSubs = await addonSubtitles
+            if !fetchedSubs.isEmpty { out.subtitleURLs = Self.mergeURLs(out.subtitleURLs, fetchedSubs) }
             DiagLog.log("re-resolved \(item.title) via \(provider.label)", "nuvio")
             return out
         }
         guard let ref = item.nuvioStream else { return item }
+        async let addonSubtitles = fetchSubtitles(type: ref.type, id: Self.baseMetaId(from: ref.videoId), videoId: ref.videoId, preferredLanguage: preferredSubtitleLanguage)
         let addon = ref.addonID.flatMap { id in addons.first { $0.id == id } }
             ?? (!ref.addonBase.isEmpty ? addons.first { $0.base == ref.addonBase } : nil)
         guard let addon,
               let fresh = try? await streams(addon, type: ref.type, videoId: ref.videoId).filter(\.isPlayable),
-              !fresh.isEmpty else { return item }
+              !fresh.isEmpty else {
+            var out = item
+            let fetchedSubs = await addonSubtitles
+            if !fetchedSubs.isEmpty { out.subtitleURLs = Self.mergeURLs(out.subtitleURLs, fetchedSubs) }
+            return out
+        }
         let pick = fresh.first { ref.bingeGroup != nil && $0.bingeGroup == ref.bingeGroup }
             ?? fresh.first { ref.filename != nil && $0.filename == ref.filename }
             ?? fresh[0]
@@ -500,7 +667,9 @@ final class NuvioClient: ObservableObject {
         out.httpHeaders = pick.headers.isEmpty ? nil : pick.headers
         out.userAgent = Self.userAgent(in: pick.headers)
         out.nuvioStream?.resolvedAt = Date()
-        if !pick.subtitles.isEmpty { out.subtitleURLs = pick.subtitles }
+        let fetchedSubs = await addonSubtitles
+        let mergedSubs = Self.mergeURLs(pick.subtitles.isEmpty ? out.subtitleURLs : pick.subtitles, fetchedSubs)
+        if !mergedSubs.isEmpty { out.subtitleURLs = mergedSubs }
         DiagLog.log("re-resolved \(item.title) via \(addon.name)", "nuvio")
         return out
     }

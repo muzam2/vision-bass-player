@@ -11,6 +11,9 @@ struct LibraryGridView: View {
     @State private var mode: Mode = .home
     @State private var filter: Filter = .all
     @State private var sort: Sort = .title
+    @State private var unwatchedOnly = false
+    @State private var qualityFilter: QualityFilter = .all
+    @State private var selectedGenre: String? = nil
     @State private var path = NavigationPath()
 
     enum Mode: String, CaseIterable, Identifiable {
@@ -24,8 +27,31 @@ struct LibraryGridView: View {
     }
 
     enum Sort: String, CaseIterable, Identifiable {
-        case title = "Title", recent = "Recently played"
+        case title = "Title"
+        case dateAdded = "Date Added"
+        case releaseYear = "Release Year"
+        case rating = "Rating"
+        case recent = "Recently Played"
         var id: String { rawValue }
+    }
+
+    enum QualityFilter: String, CaseIterable, Identifiable {
+        case all = "All", uhd = "4K", hdr = "HDR", stereo3D = "3D"
+        var id: String { rawValue }
+    }
+
+    private var availableGenres: [String] {
+        Array(Set(library.items(for: source).flatMap { $0.genres ?? [] })).sorted()
+    }
+
+    private var hasActiveFilters: Bool {
+        unwatchedOnly || qualityFilter != .all || selectedGenre != nil
+    }
+
+    private static func effectiveYear(for item: MediaItem) -> Int {
+        if let y = item.year { return y }
+        if let sub = item.subtitle, let y = Int(sub.prefix(4)), y >= 1900 && y <= 2100 { return y }
+        return 0
     }
 
     private var items: [MediaItem] {
@@ -35,11 +61,50 @@ struct LibraryGridView: View {
         case .movies: list = list.filter { !$0.isEpisode && !$0.isShow }
         case .episodes: list = list.filter { $0.isEpisode || $0.isShow }
         }
+        if unwatchedOnly {
+            list = list.filter { $0.isWatched != true }
+        }
+        switch qualityFilter {
+        case .all: break
+        case .uhd:
+            list = list.filter { ($0.height ?? 0) >= 2000 || ($0.width ?? 0) >= 3500 }
+        case .hdr:
+            list = list.filter { item in
+                guard let r = item.videoRange, !r.isEmpty else { return false }
+                return r.uppercased() != "SDR"
+            }
+        case .stereo3D:
+            list = list.filter { $0.stereo?.isStereo == true }
+        }
+        if let genre = selectedGenre {
+            list = list.filter { $0.genres?.contains(genre) == true }
+        }
         let q = search.trimmingCharacters(in: .whitespaces)
         if !q.isEmpty {
             list = list.filter { $0.title.localizedCaseInsensitiveContains(q) || ($0.subtitle?.localizedCaseInsensitiveContains(q) ?? false) }
         }
-        if sort == .recent {
+        switch sort {
+        case .title:
+            list.sort { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
+        case .dateAdded:
+            list.sort { a, b in
+                let da = a.addedAt ?? 0, db = b.addedAt ?? 0
+                if da != db { return da > db }
+                return a.title.localizedCaseInsensitiveCompare(b.title) == .orderedAscending
+            }
+        case .releaseYear:
+            list.sort { a, b in
+                let ya = Self.effectiveYear(for: a), yb = Self.effectiveYear(for: b)
+                if ya != yb { return ya > yb }
+                return a.title.localizedCaseInsensitiveCompare(b.title) == .orderedAscending
+            }
+        case .rating:
+            list.sort { a, b in
+                let ra = a.rating ?? -1, rb = b.rating ?? -1
+                if ra != rb { return ra > rb }
+                return a.title.localizedCaseInsensitiveCompare(b.title) == .orderedAscending
+            }
+        case .recent:
             let order = Dictionary(uniqueKeysWithValues: library.recents.enumerated().map { ($1.id, $0) })
             list.sort { (order[$0.id] ?? .max, $0.title) < (order[$1.id] ?? .max, $1.title) }
         }
@@ -90,14 +155,35 @@ struct LibraryGridView: View {
                             .pickerStyle(.segmented)
                         }
                         Menu {
-                            if mode == .library {
+                            if showsLibrary {
                                 Picker("Sort", selection: $sort) {
                                     ForEach(Sort.allCases) { Text($0.rawValue).tag($0) }
                                 }
+                                Divider()
+                                Toggle("Unwatched only", isOn: $unwatchedOnly)
+                                Picker("Quality", selection: $qualityFilter) {
+                                    ForEach(QualityFilter.allCases) { Text($0.rawValue).tag($0) }
+                                }
+                                if !availableGenres.isEmpty {
+                                    Picker("Genre", selection: $selectedGenre) {
+                                        Text("All Genres").tag(String?.none)
+                                        ForEach(availableGenres, id: \.self) { g in
+                                            Text(g).tag(String?.some(g))
+                                        }
+                                    }
+                                }
+                                if hasActiveFilters {
+                                    Button("Clear filters", role: .destructive) {
+                                        unwatchedOnly = false
+                                        qualityFilter = .all
+                                        selectedGenre = nil
+                                    }
+                                }
+                                Divider()
                             }
                             Button { Task { await refreshAll() } } label: { Label("Refresh", systemImage: "arrow.clockwise") }
                         } label: {
-                            Label("More", systemImage: "ellipsis.circle")
+                            Label("More", systemImage: hasActiveFilters ? "line.3.horizontal.decrease.circle.fill" : "ellipsis.circle")
                         }
                     }
                 }
@@ -106,6 +192,9 @@ struct LibraryGridView: View {
             .task(id: "\(source.rawValue)-\(library.isSignedIn(source))") {
                 // Series are single cards, so "All" stays tidy.
                 filter = .all
+                unwatchedOnly = false
+                qualityFilter = .all
+                selectedGenre = nil
                 guard library.isSignedIn(source) else { return }
                 // Rows are re-fetched when the tab comes back after a minute (and right after
                 // playback stops, see LibraryStore.report); the full list only when empty.
@@ -188,11 +277,18 @@ struct LibraryGridView: View {
                 .padding(.horizontal, 18).padding(.vertical, 12)
                 .background(.regularMaterial, in: Capsule())
                 #endif
+                if hasActiveFilters {
+                    activeFilterChips
+                }
                 VStack(alignment: .leading, spacing: 14) {
                     SectionHeader(title: search.isEmpty ? "Library" : "Results",
                                   detail: library.isBusy(source) ? "\(items.count) · loading…" : "\(items.count)")
                     if items.isEmpty {
-                        Text("No titles match “\(search)”.").foregroundStyle(.secondary)
+                        if !search.trimmingCharacters(in: .whitespaces).isEmpty {
+                            Text("No titles match “\(search)”.").foregroundStyle(.secondary)
+                        } else {
+                            Text("No titles match the active filters.").foregroundStyle(.secondary)
+                        }
                     }
                     LazyVGrid(columns: Metrics.posterColumns, alignment: .leading, spacing: Metrics.spacing) {
                         ForEach(items) { item in
@@ -206,6 +302,47 @@ struct LibraryGridView: View {
             .padding(Metrics.pagePadding)
         }
         .refreshable { await library.refresh(source) }
+    }
+
+    private var activeFilterChips: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 10) {
+                if unwatchedOnly {
+                    filterChip("Unwatched") { unwatchedOnly = false }
+                }
+                if qualityFilter != .all {
+                    filterChip("Quality: \(qualityFilter.rawValue)") { qualityFilter = .all }
+                }
+                if let genre = selectedGenre {
+                    filterChip("Genre: \(genre)") { selectedGenre = nil }
+                }
+                Button("Clear all") {
+                    unwatchedOnly = false
+                    qualityFilter = .all
+                    selectedGenre = nil
+                }
+                .buttonStyle(.bordered)
+                #if !os(tvOS)
+                .controlSize(.small)
+                #endif
+            }
+            .padding(.vertical, 2)
+        }
+    }
+
+    private func filterChip(_ title: String, onRemove: @escaping () -> Void) -> some View {
+        Button(action: onRemove) {
+            HStack(spacing: 6) {
+                Text(title)
+                Image(systemName: "xmark.circle.fill")
+                    .font(.caption)
+            }
+            .font(.caption.weight(.semibold))
+        }
+        .buttonStyle(.borderedProminent)
+        #if !os(tvOS)
+        .controlSize(.small)
+        #endif
     }
 }
 

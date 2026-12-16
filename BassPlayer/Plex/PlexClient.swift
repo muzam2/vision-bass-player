@@ -365,7 +365,7 @@ final class PlexClient: ObservableObject, MediaServerClient {
             .init(name: "type", value: String(type)),          // 1 = movie, 2 = show, 4 = episode
             .init(name: "sort", value: sort),
             .init(name: "includeGuids", value: "0"),
-            .init(name: "excludeElements", value: "Genre,Country,Director,Writer,Role,Collection,Label,Producer,Similar,Field,Image,UltraBlurColors,Guid"),
+            .init(name: "excludeElements", value: "Country,Director,Writer,Role,Collection,Label,Producer,Similar,Field,Image,UltraBlurColors,Guid"),
             .init(name: "X-Plex-Container-Start", value: String(start)),
             .init(name: "X-Plex-Container-Size", value: String(size)),
         ]
@@ -389,6 +389,14 @@ final class PlexClient: ObservableObject, MediaServerClient {
             audioChannels: nil, videoRange: nil, isEpisode: false, width: nil, height: nil, stereo: nil)
         mi.showKey = m.ratingKey
         mi.artURL = m.art.flatMap { tokened($0, base: base) }
+        mi.year = m.year
+        mi.addedAt = m.addedAt
+        mi.rating = m.audienceRating ?? m.rating
+        let showGenres = (m.Genre ?? []).map(\.tag)
+        if !showGenres.isEmpty { mi.genres = showGenres }
+        if let total = m.leafCount, total > 0, let viewed = m.viewedLeafCount {
+            mi.isWatched = viewed >= total
+        }
         return mi
     }
 
@@ -434,14 +442,7 @@ final class PlexClient: ObservableObject, MediaServerClient {
 
         let videoStream = part.Stream?.first { $0.streamType == 1 }
         let audioStream = part.Stream?.first { $0.streamType == 2 && ($0.selected ?? false) } ?? part.Stream?.first { $0.streamType == 2 }
-        var range: String? = nil
-        if let cp = videoStream?.colorPrimaries, cp.contains("2020") {
-            if let tf = videoStream?.colorTrc, tf.contains("arib") { range = "HLG" }
-            else if videoStream?.DOVIPresent == true { range = "Dolby Vision" }
-            else { range = "HDR10" }
-        } else if videoStream?.DOVIPresent == true {
-            range = "Dolby Vision"
-        }
+        let range = Self.videoRange(for: videoStream)
 
         var subs: [URL] = []
         for st in part.Stream ?? [] where st.streamType == 3 {
@@ -480,7 +481,43 @@ final class PlexClient: ObservableObject, MediaServerClient {
             mi.artURL = m.art.flatMap { tokened($0) }
         }
         if let vo = m.viewOffset, vo > 0 { mi.serverResumeSeconds = Double(vo) / 1000 }
+        mi.year = m.year
+        mi.addedAt = m.addedAt
+        mi.rating = m.audienceRating ?? m.rating
+        let itemGenres = (m.Genre ?? []).map(\.tag)
+        if !itemGenres.isEmpty { mi.genres = itemGenres }
+        mi.isWatched = (m.viewCount ?? 0) > 0
         return mi
+    }
+
+    private static func videoRange(for stream: PlexMetadata.Stream?) -> String? {
+        if let cp = stream?.colorPrimaries, cp.contains("2020") {
+            if let tf = stream?.colorTrc, tf.contains("arib") { return "HLG" }
+            if stream?.DOVIPresent == true { return "Dolby Vision" }
+            return "HDR10"
+        } else if stream?.DOVIPresent == true {
+            return "Dolby Vision"
+        }
+        return nil
+    }
+
+    private static func versionLabel(width: Int?, height: Int?, videoCodec: String?, videoRange: String?,
+                                     audioCodec: String?, audioChannels: Int?, container: String?, index: Int) -> String {
+        var parts: [String] = []
+        if let w = width, let h = height, w > 0, h > 0 {
+            if w >= 3500 || h >= 2000 { parts.append("4K") }
+            else if w >= 1800 || h >= 1000 { parts.append("1080p") }
+            else if w >= 1200 || h >= 700 { parts.append("720p") }
+            else { parts.append("\(h)p") }
+        }
+        if let vc = videoCodec, !vc.isEmpty { parts.append(vc.uppercased()) }
+        if let vr = videoRange, !vr.isEmpty, vr.uppercased() != "SDR" { parts.append(vr) }
+        if let ac = audioCodec, !ac.isEmpty {
+            let ch = audioChannels.map { $0 == 6 ? " 5.1" : $0 == 8 ? " 7.1" : $0 == 2 ? " 2.0" : $0 == 1 ? " 1.0" : " \($0)ch" } ?? ""
+            parts.append("\(ac.uppercased())\(ch)")
+        }
+        if parts.isEmpty, let c = container, !c.isEmpty { parts.append(c.uppercased()) }
+        return parts.isEmpty ? "Version \(index + 1)" : parts.joined(separator: " · ")
     }
 
     // MARK: - Playback reporting (On Deck / resume / scrobble on the server)
@@ -637,6 +674,39 @@ final class PlexClient: ObservableObject, MediaServerClient {
                 )
             }
             let backdrop = (m.type == "episode" ? (m.grandparentArt ?? m.art ?? m.thumb) : (m.art ?? m.thumb)).flatMap(tokened)
+            var versions: [MediaVersion] = []
+            if let medias = m.Media, medias.count > 1 {
+                for (idx, media) in medias.enumerated() {
+                    guard let part = media.Part?.first else { continue }
+                    let direct = tokened(part.key)
+                    let vStream = part.Stream?.first { $0.streamType == 1 }
+                    let aStream = part.Stream?.first { $0.streamType == 2 && ($0.selected ?? false) } ?? part.Stream?.first { $0.streamType == 2 }
+                    let vRange = Self.videoRange(for: vStream)
+                    let vCodec = media.videoCodec ?? vStream?.codec
+                    let aCodec = aStream?.codec ?? media.audioCodec
+                    let aChannels = aStream?.channels ?? media.audioChannels
+                    let container = part.container ?? media.container
+                    let label = Self.versionLabel(
+                        width: media.width, height: media.height,
+                        videoCodec: vCodec, videoRange: vRange,
+                        audioCodec: aCodec, audioChannels: aChannels,
+                        container: container, index: idx
+                    )
+                    versions.append(MediaVersion(
+                        id: "\(idx)-\(part.key)",
+                        label: label,
+                        directURL: direct,
+                        avPlayerURL: direct,
+                        container: container,
+                        videoCodec: vCodec,
+                        audioCodec: aCodec,
+                        audioChannels: aChannels,
+                        videoRange: vRange,
+                        width: media.width,
+                        height: media.height
+                    ))
+                }
+            }
             return MediaDetails(
                 item: refreshed,
                 tagline: m.tagline,
@@ -653,7 +723,8 @@ final class PlexClient: ObservableObject, MediaServerClient {
                 subtitleTracks: subtitleTracks,
                 isWatched: (m.viewCount ?? 0) > 0,
                 markers: parsedMarkers,
-                backdropURL: backdrop
+                backdropURL: backdrop,
+                versions: versions
             )
         } catch {
             DiagLog.log("Plex details failed for \(ratingKey): \(error.localizedDescription)", "plex")
@@ -680,6 +751,60 @@ final class PlexClient: ObservableObject, MediaServerClient {
             }
             return MediaMarker(kind: kind, start: Double(startMs) / 1000, end: Double(endMs) / 1000)
         }
+    }
+
+    /// Movies and series in this Plex library featuring the given actor.
+    func items(featuringActor name: String) async -> [MediaItem] {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, isSignedIn, !demoMode, let base = URL(string: serverURL) else { return [] }
+        if sections.isEmpty {
+            if let all = try? await send(request(base.appendingPathComponent("library/sections")), as: PlexContainer<PlexDirectory>.self) {
+                sections = (all.MediaContainer.Directory ?? []).filter { $0.type == "movie" || $0.type == "show" }
+            }
+        }
+        var found: [PlexMetadata] = []
+        // 1) Query /hubs/search for matching actor directories (and follow their key).
+        if var comps = URLComponents(url: base.appendingPathComponent("hubs/search"), resolvingAgainstBaseURL: false) {
+            comps.queryItems = [
+                .init(name: "query", value: trimmed),
+                .init(name: "limit", value: "40"),
+                .init(name: "includeGuids", value: "0"),
+            ]
+            if let url = comps.url, let page = try? await send(request(url), as: PlexHubContainer.self) {
+                let hubs = page.MediaContainer.Hub ?? []
+                for hub in hubs where hub.type?.lowercased() == "actor" {
+                    for dir in hub.Directory ?? [] {
+                        let label = dir.tag ?? dir.title ?? ""
+                        guard label.localizedCaseInsensitiveCompare(trimmed) == .orderedSame else { continue }
+                        guard let keyPath = dir.fastKey ?? dir.key, !keyPath.isEmpty else { continue }
+                        if let actorURL = URL(string: keyPath, relativeTo: base)?.absoluteURL,
+                           let res = try? await send(request(actorURL), as: PlexContainer<PlexMetadata>.self) {
+                            found.append(contentsOf: res.MediaContainer.Metadata ?? [])
+                        }
+                    }
+                }
+            }
+        }
+        // 2) Fallback: query each movie/show section directly with ?actor=<name>.
+        if found.isEmpty {
+            for dir in sections {
+                let typeVal = dir.type == "show" ? "2" : "1"
+                guard var comps = URLComponents(url: base.appendingPathComponent("library/sections/\(dir.key)/all"), resolvingAgainstBaseURL: false) else { continue }
+                comps.queryItems = [
+                    .init(name: "type", value: typeVal),
+                    .init(name: "actor", value: trimmed),
+                    .init(name: "includeGuids", value: "0"),
+                    .init(name: "X-Plex-Container-Size", value: "50"),
+                ]
+                if let url = comps.url,
+                   let res = try? await send(request(url), as: PlexContainer<PlexMetadata>.self) {
+                    found.append(contentsOf: res.MediaContainer.Metadata ?? [])
+                }
+            }
+        }
+        return found.compactMap { m in
+            m.type == "show" ? showItem(from: m, base: base) : mediaItem(from: m, base: base)
+        }.uniquedByID
     }
 }
 
@@ -871,7 +996,17 @@ private struct PlexHubContainer: Decodable, Sendable {
         let Metadata: [PlexMetadata]?
         let Hub: [Hub]?
     }
-    struct Hub: Decodable, Sendable { let Metadata: [PlexMetadata]? }
+    struct Hub: Decodable, Sendable {
+        let type: String?
+        let Metadata: [PlexMetadata]?
+        let Directory: [HubDirectory]?
+    }
+    struct HubDirectory: Decodable, Sendable {
+        let key: String?
+        let fastKey: String?
+        let tag: String?
+        let title: String?
+    }
 }
 
 private struct PlexDirectory: Decodable, Sendable {
@@ -891,6 +1026,7 @@ private struct PlexMetadata: Decodable, Sendable {
     let grandparentTitle: String?
     let grandparentRatingKey: String?
     let leafCount: Int?
+    let viewedLeafCount: Int?
     let parentIndex: Int?
     let index: Int?
     let viewOffset: Int?

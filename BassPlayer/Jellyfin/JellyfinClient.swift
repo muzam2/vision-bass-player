@@ -151,9 +151,29 @@ final class JellyfinClient: ObservableObject, MediaServerClient {
     // MARK: - Library
 
     static let pageSize = 500
-    private static let itemFields = "MediaSources,Overview,ProductionYear,RunTimeTicks,SeriesName,ParentIndexNumber,IndexNumber,Path,Video3DFormat,UserData"
+    private static let itemFields = "MediaSources,Overview,ProductionYear,RunTimeTicks,SeriesName,ParentIndexNumber,IndexNumber,Path,Video3DFormat,UserData,Genres,DateCreated,CommunityRating,OfficialRating"
     /// Rows mix series and playable items, so they ask for both sets of fields.
     private static let shelfFields = itemFields + ",ChildCount,RecursiveItemCount"
+
+    private static let isoFractional: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+
+    private static let isoPlain: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        return f
+    }()
+
+    private static func parseUnixSeconds(_ raw: String?) -> Int? {
+        guard let raw, !raw.isEmpty else { return nil }
+        if let d = isoFractional.date(from: raw) ?? isoPlain.date(from: raw) {
+            return Int(d.timeIntervalSince1970)
+        }
+        return nil
+    }
 
     /// Series come as one card each (episodes load when a series is opened); movies arrive in
     /// pages of 500 and are shown as they land. Fetching every episode of every show in one
@@ -178,7 +198,7 @@ final class JellyfinClient: ObservableObject, MediaServerClient {
                 .init(name: "Recursive", value: "true"),
                 .init(name: "SortBy", value: "SortName"),
                 .init(name: "SortOrder", value: "Ascending"),
-                .init(name: "Fields", value: "Overview,ProductionYear,ChildCount,RecursiveItemCount,UserData"),
+                .init(name: "Fields", value: "Overview,ProductionYear,ChildCount,RecursiveItemCount,UserData,Genres,DateCreated,CommunityRating,OfficialRating"),
             ])
             let series = try await send(seriesReq, as: ItemsPage.self)
             guard generation == loadGeneration else { return }
@@ -228,6 +248,11 @@ final class JellyfinClient: ObservableObject, MediaServerClient {
             audioChannels: nil, videoRange: nil, isEpisode: false, width: nil, height: nil, stereo: nil)
         mi.showKey = item.Id
         mi.artURL = backdropURL(for: item, base: base)
+        mi.year = item.ProductionYear
+        mi.addedAt = Self.parseUnixSeconds(item.DateCreated)
+        mi.rating = item.CommunityRating
+        if let g = item.Genres, !g.isEmpty { mi.genres = g }
+        mi.isWatched = item.UserData?.Played
         return mi
     }
 
@@ -362,7 +387,55 @@ final class JellyfinClient: ObservableObject, MediaServerClient {
             mi.artURL = backdropURL(for: item, base: base)
         }
         if let ticks = item.UserData?.PlaybackPositionTicks, ticks > 0 { mi.serverResumeSeconds = Double(ticks) / 10_000_000 }
+        mi.year = item.ProductionYear
+        mi.addedAt = Self.parseUnixSeconds(item.DateCreated)
+        mi.rating = item.CommunityRating
+        if let g = item.Genres, !g.isEmpty { mi.genres = g }
+        mi.isWatched = item.UserData?.Played
         return mi
+    }
+
+    private func streamURLs(itemId: String, mediaSourceId: String, container: String?, base: URL, token: String) -> (direct: URL?, avPlayer: URL?) {
+        let directURL = makeURL(base: base, path: "Videos/\(itemId)/stream", query: [
+            .init(name: "static", value: "true"),
+            .init(name: "mediaSourceId", value: mediaSourceId),
+            .init(name: "api_key", value: token),
+        ])
+        let avFriendly = ["mp4", "m4v", "mov"].contains(container?.lowercased() ?? "")
+        if avFriendly { return (directURL, directURL) }
+        let avURL = makeURL(base: base, path: "Videos/\(itemId)/stream.mp4", query: [
+            .init(name: "static", value: "false"),
+            .init(name: "mediaSourceId", value: mediaSourceId),
+            .init(name: "api_key", value: token),
+            .init(name: "DeviceId", value: deviceId),
+            .init(name: "Container", value: "mp4"),
+            .init(name: "VideoCodec", value: "hevc,h264"),
+            .init(name: "AudioCodec", value: "eac3,ac3,aac"),
+            .init(name: "MaxAudioChannels", value: "6"),
+            .init(name: "AllowVideoStreamCopy", value: "true"),
+            .init(name: "AllowAudioStreamCopy", value: "true"),
+        ])
+        return (directURL, avURL)
+    }
+
+    private static func versionLabel(width: Int?, height: Int?, videoCodec: String?, videoRange: String?,
+                                     audioCodec: String?, audioChannels: Int?, container: String?, fallbackName: String?, index: Int) -> String {
+        var parts: [String] = []
+        if let w = width, let h = height, w > 0, h > 0 {
+            if w >= 3500 || h >= 2000 { parts.append("4K") }
+            else if w >= 1800 || h >= 1000 { parts.append("1080p") }
+            else if w >= 1200 || h >= 700 { parts.append("720p") }
+            else { parts.append("\(h)p") }
+        }
+        if let vc = videoCodec, !vc.isEmpty { parts.append(vc.uppercased()) }
+        if let vr = videoRange, !vr.isEmpty, vr.uppercased() != "SDR" { parts.append(vr) }
+        if let ac = audioCodec, !ac.isEmpty {
+            let ch = audioChannels.map { $0 == 6 ? " 5.1" : $0 == 8 ? " 7.1" : $0 == 2 ? " 2.0" : $0 == 1 ? " 1.0" : " \($0)ch" } ?? ""
+            parts.append("\(ac.uppercased())\(ch)")
+        }
+        if parts.isEmpty, let n = fallbackName, !n.isEmpty { return n }
+        if parts.isEmpty, let c = container, !c.isEmpty { parts.append(c.uppercased()) }
+        return parts.isEmpty ? "Version \(index + 1)" : parts.joined(separator: " · ")
     }
 
     // MARK: - Playback reporting (Continue Watching / watched on the server)
@@ -487,6 +560,36 @@ final class JellyfinClient: ObservableObject, MediaServerClient {
                 backdrop = backdropURL(for: jf, base: base)
             }
             let aired = jf.PremiereDate.map { String($0.prefix(10)) }
+            var versions: [MediaVersion] = []
+            if let token = accessToken, let sources = jf.MediaSources, sources.count > 1 {
+                for (idx, ms) in sources.enumerated() {
+                    let msStreams = ms.MediaStreams ?? []
+                    let video = msStreams.first { $0.Type == "Video" }
+                    let audio = msStreams.first { $0.Type == "Audio" && ($0.IsDefault ?? false) } ?? msStreams.first { $0.Type == "Audio" }
+                    let container = (ms.Container ?? jf.Container)?.lowercased()
+                    let urls = streamURLs(itemId: jf.Id, mediaSourceId: ms.Id ?? jf.Id, container: container, base: base, token: token)
+                    let vRange = video?.VideoRangeType ?? video?.VideoRange
+                    let label = Self.versionLabel(
+                        width: video?.Width, height: video?.Height,
+                        videoCodec: video?.Codec, videoRange: vRange,
+                        audioCodec: audio?.Codec, audioChannels: audio?.Channels,
+                        container: container, fallbackName: ms.Name, index: idx
+                    )
+                    versions.append(MediaVersion(
+                        id: ms.Id ?? "v-\(idx)",
+                        label: label,
+                        directURL: urls.direct,
+                        avPlayerURL: urls.avPlayer,
+                        container: container,
+                        videoCodec: video?.Codec,
+                        audioCodec: audio?.Codec,
+                        audioChannels: audio?.Channels,
+                        videoRange: vRange,
+                        width: video?.Width,
+                        height: video?.Height
+                    ))
+                }
+            }
             return MediaDetails(
                 item: refreshed,
                 tagline: jf.Taglines?.first,
@@ -503,7 +606,8 @@ final class JellyfinClient: ObservableObject, MediaServerClient {
                 subtitleTracks: subtitleTracks,
                 isWatched: jf.UserData?.Played ?? false,
                 markers: await fetchedMarkers,
-                backdropURL: backdrop
+                backdropURL: backdrop,
+                versions: versions
             )
         } catch {
             DiagLog.log("Jellyfin details failed for \(itemId): \(error.localizedDescription)", "jellyfin")
@@ -544,6 +648,26 @@ final class JellyfinClient: ObservableObject, MediaServerClient {
         }
         markersCache[itemId] = found
         return found
+    }
+
+    /// Movies and series in this Jellyfin library featuring the given actor.
+    func items(featuringActor name: String) async -> [MediaItem] {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, isSignedIn, !demoMode, !storedUserId.isEmpty else { return [] }
+        do {
+            let req = try request("Users/\(storedUserId)/Items", query: [
+                .init(name: "Person", value: trimmed),
+                .init(name: "Recursive", value: "true"),
+                .init(name: "IncludeItemTypes", value: "Movie,Series"),
+                .init(name: "Fields", value: Self.shelfFields),
+                .init(name: "Limit", value: "50"),
+            ])
+            let page = try await send(req, as: ItemsPage.self)
+            return page.Items.compactMap { $0.Type == "Series" ? showItem(from: $0) : mediaItem(from: $0) }.uniquedByID
+        } catch {
+            DiagLog.log("Jellyfin actor search failed for \(trimmed): \(error.localizedDescription)", "jellyfin")
+            return []
+        }
     }
 }
 
@@ -650,6 +774,7 @@ struct JellyfinItem: Decodable, Sendable {
     let OfficialRating: String?
     let CommunityRating: Double?
     let PremiereDate: String?
+    let DateCreated: String?
     let Taglines: [String]?
     let Genres: [String]?
     let Studios: [NamedTag]?
@@ -673,6 +798,7 @@ struct JellyfinItem: Decodable, Sendable {
 
     struct MediaSource: Decodable, Sendable {
         let Id: String?
+        let Name: String?
         let Container: String?
         let Path: String?
         let MediaStreams: [MediaStream]?

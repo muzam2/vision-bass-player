@@ -12,6 +12,21 @@ struct MediaMarker: Hashable, Codable, Sendable {
     let end: Double
 }
 
+/// One selectable file version of a movie or episode (e.g. 4K HDR vs 1080p SDR).
+struct MediaVersion: Identifiable, Hashable, Sendable {
+    let id: String
+    let label: String
+    let directURL: URL?
+    let avPlayerURL: URL?
+    let container: String?
+    let videoCodec: String?
+    let audioCodec: String?
+    let audioChannels: Int?
+    let videoRange: String?
+    let width: Int?
+    let height: Int?
+}
+
 /// Rich Plex / Jellyfin metadata shown on the Movie & Episode detail screen.
 struct MediaDetails: Sendable {
     struct CastMember: Identifiable, Hashable, Sendable {
@@ -38,4 +53,6 @@ struct MediaDetails: Sendable {
     var markers: [MediaMarker] = []
     /// Full-width backdrop image (series backdrop for episodes, film backdrop for movies).
     var backdropURL: URL?
+    /// Alternate file versions (multi-version movies/episodes on Plex or Jellyfin).
+    var versions: [MediaVersion] = []
 }
