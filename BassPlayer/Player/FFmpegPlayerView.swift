@@ -708,6 +708,7 @@ struct FFmpegPlayerView: View {
     @AppStorage("bass.leadMs") private var leadMs: Int = 0
     #if os(visionOS)
     @EnvironmentObject private var immersive: ImmersiveScreenModel
+    @Environment(\.openImmersiveSpace) private var openImmersiveSpace
     #endif
 
     private var immersiveStereoActive: Bool {
@@ -739,6 +740,15 @@ struct FFmpegPlayerView: View {
                 Task { session.setSponsorSegments(await library.youtube.sponsorSegments(for: item)) }
             }
             ImmersiveScreenBridge.shared.avPlayer = nil
+            #if os(visionOS)
+            if (library.autoOpenCinema || library.pendingOpenCinema) && !immersive.isOpen {
+                library.pendingOpenCinema = false
+                Task {
+                    let result = await openImmersiveSpace(id: ImmersiveScreenSpace.id)
+                    DiagLog.log("auto-open cinema → \(result)", "immersive")
+                }
+            }
+            #endif
         }
         .onDisappear {
             guard playback.item?.id == item.id else { return }
@@ -766,44 +776,8 @@ struct FFmpegPlayerView: View {
         #if os(visionOS)
         FFmpegPlayerChrome(item: item, url: url, playback: playback, session: session, onNextEpisode: onNextEpisode)
         #else
-        KSVideoPlayerView(coordinator: playback.coordinator, url: url, options: session.options, title: item.title,
-                          subtitleDataSouce: item.subtitleURLs.isEmpty ? nil : URLSubtitleDataSouce(urls: item.subtitleURLs))
-            .overlay(alignment: .topTrailing) { statusChip(session).padding(12) }
-            .overlay(alignment: .bottomTrailing) {
-                if session.activeIntroEnd != nil {
-                    Button { session.skipIntro() } label: {
-                        Label("Skip Intro", systemImage: "forward.fill")
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .padding(32)
-                } else if session.inCreditsOrEnding, let onNextEpisode, let next = library.next(after: item) {
-                    Button { onNextEpisode() } label: {
-                        Label("Next: \(next.episodeCode)", systemImage: "forward.end.fill")
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .padding(32)
-                }
-            }
+        TVPlayerChrome(item: item, url: url, playback: playback, session: session, onNextEpisode: onNextEpisode)
         #endif
-    }
-
-    private func statusChip(_ session: FFmpegSession) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: session.tapInstalled ? "waveform" : "waveform.slash")
-            BassTapLabel(installed: session.tapInstalled, audioFormat: session.audioFormat, meter: session.bassMeter)
-            Text("·")
-            Text(session.backendName)
-            if let dv = session.doviStatus { Text("·"); Text(dv) }
-            if session.sponsorSkips > 0 { Text("·"); Text("Skipped \(session.sponsorSkips)") }
-        }
-        .font(.caption)
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .background(.regularMaterial, in: Capsule())
-        .foregroundStyle(session.tapInstalled ? .green : .secondary)
-        .allowsHitTesting(false)
-        .accessibilityElement(children: .combine)
-        .accessibilityIdentifier("statusChip")
     }
 }
 

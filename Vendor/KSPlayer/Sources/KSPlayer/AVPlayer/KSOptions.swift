@@ -360,6 +360,15 @@ open class KSOptions {
         }
     }
 
+    #if os(tvOS) || os(xrOS)
+    @MainActor
+    private static func activeDisplayWindow() -> UIWindow? {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let activeScene = scenes.first { $0.activationState == .foregroundActive } ?? scenes.first
+        return activeScene?.keyWindow ?? activeScene?.windows.first
+    }
+    #endif
+
     @MainActor
     open func updateVideo(refreshRate: Float, isDovi: Bool, formatDescription: CMFormatDescription?) {
         #if os(tvOS) || os(xrOS)
@@ -367,17 +376,20 @@ open class KSOptions {
          快速更改preferredDisplayCriteria，会导致isDisplayModeSwitchInProgress变成true。
          例如退出一个视频，然后在3s内重新进入的话。所以不判断isDisplayModeSwitchInProgress了
          */
-        guard let displayManager = UIApplication.shared.windows.first?.avDisplayManager,
-              displayManager.isDisplayCriteriaMatchingEnabled
-        else {
+        guard let displayManager = Self.activeDisplayWindow()?.avDisplayManager else {
+            KSLog(level: .warning, "[display] no active UIWindowScene for avDisplayManager")
             return
         }
-        if var dynamicRange = formatDescription?.dynamicRange {
-            if dynamicRange == .dolbyVision {
-                dynamicRange = .hdr10
-            }
-            displayManager.preferredDisplayCriteria = AVDisplayCriteria(refreshRate: refreshRate, videoDynamicRange: dynamicRange.rawValue)
+        guard displayManager.isDisplayCriteriaMatchingEnabled else {
+            KSLog(level: .warning, "[display] display criteria matching disabled in system settings")
+            return
         }
+        var dynamicRange = formatDescription?.dynamicRange ?? .sdr
+        if dynamicRange == .dolbyVision {
+            dynamicRange = .hdr10
+        }
+        displayManager.preferredDisplayCriteria = AVDisplayCriteria(refreshRate: refreshRate, videoDynamicRange: dynamicRange.rawValue)
+        KSLog(level: .warning, "[display] preferredDisplayCriteria refreshRate=\(refreshRate) dynamicRange=\(dynamicRange) isDovi=\(isDovi)")
         #endif
     }
 
@@ -451,7 +463,10 @@ open class KSOptions {
     open func playerLayerDeinit() {
         #if os(tvOS) || os(xrOS)
         runOnMainThread {
-            UIApplication.shared.windows.first?.avDisplayManager.preferredDisplayCriteria = nil
+            if let displayManager = Self.activeDisplayWindow()?.avDisplayManager {
+                displayManager.preferredDisplayCriteria = nil
+                KSLog(level: .warning, "[display] preferredDisplayCriteria cleared")
+            }
         }
         #endif
     }

@@ -1,8 +1,8 @@
-#if os(visionOS)
 import SwiftUI
 import AVFoundation
 import KSPlayer
 
+#if os(visionOS)
 /// Bass Player's own player UI on visionOS, wrapped around KSPlayer's bare video view.
 ///
 /// KSPlayer's stock `KSVideoPlayerView` put its subtitle/audio menus in a scene-bottom ornament
@@ -19,6 +19,7 @@ struct FFmpegPlayerChrome: View {
     @EnvironmentObject private var library: LibraryStore
     @EnvironmentObject private var immersive: ImmersiveScreenModel
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.openImmersiveSpace) private var openImmersiveSpace
     @Environment(\.dismissImmersiveSpace) private var dismissImmersiveSpace
     @State private var showControls = true
     @State private var hideTask: Task<Void, Never>?
@@ -58,6 +59,10 @@ struct FFmpegPlayerChrome: View {
             }
         }
         .contentShape(Rectangle())
+        .focusable()
+        .onKeyPress(phases: .down) { press in
+            handleKeyPress(press)
+        }
         .onTapGesture {
             showControls.toggle()
             if showControls { scheduleHide() }
@@ -74,17 +79,88 @@ struct FFmpegPlayerChrome: View {
                 break
             }
         }
+        .onAppear {
+            if !immersive.isOpen {
+                activateGamepad()
+            }
+        }
+        .onChange(of: immersive.isOpen) { _, open in
+            if open {
+                MediaControlInput.shared.deactivate(owner: "window")
+            } else {
+                activateGamepad()
+            }
+        }
         .onDisappear {
             hideTask?.cancel()
             hideTask = nil
+            MediaControlInput.shared.deactivate(owner: "window")
         }
         .sheet(isPresented: $showScreenSettings) {
             NavigationStack {
                 ImmersiveScreenSettings()
-                    .navigationTitle("Cinema screen")
+                    .navigationTitle("Picture & subtitles")
                     .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { showScreenSettings = false } } }
             }
-            .frame(minWidth: 480, minHeight: 620)
+            .frame(minWidth: 480, minHeight: 640)
+        }
+    }
+
+    private func activateGamepad() {
+        MediaControlInput.shared.activate(owner: "window", handlers: .init(
+            onTogglePlayPause: { playback.togglePlayPause(); scheduleHide() },
+            onSkip: { playback.coordinator.skip(interval: $0); scheduleHide() },
+            onToggleHUD: {
+                showControls.toggle()
+                if showControls { scheduleHide() }
+            },
+            onRecentre: {
+                if !immersive.isOpen {
+                    Task { _ = await openImmersiveSpace(id: ImmersiveScreenSpace.id) }
+                }
+            }
+        ))
+    }
+
+    private func handleKeyPress(_ press: KeyPress) -> KeyPress.Result {
+        switch press.key {
+        case .space:
+            playback.togglePlayPause()
+            scheduleHide()
+            return .handled
+        case .leftArrow:
+            playback.coordinator.skip(interval: -10)
+            scheduleHide()
+            return .handled
+        case .rightArrow:
+            playback.coordinator.skip(interval: 30)
+            scheduleHide()
+            return .handled
+        case .upArrow:
+            if let link = BassLinkHolder.shared {
+                link.levelDb = min(12, link.levelDb + 1)
+            }
+            scheduleHide()
+            return .handled
+        case .downArrow:
+            if let link = BassLinkHolder.shared {
+                link.levelDb = max(-12, link.levelDb - 1)
+            }
+            scheduleHide()
+            return .handled
+        default:
+            let ch = press.characters.lowercased()
+            if ch == "f" || ch == "r" {
+                Task {
+                    if immersive.isOpen {
+                        await dismissImmersiveSpace()
+                    } else {
+                        _ = await openImmersiveSpace(id: ImmersiveScreenSpace.id)
+                    }
+                }
+                return .handled
+            }
+            return .ignored
         }
     }
 
@@ -175,17 +251,28 @@ struct TransportBar: View {
     /// Called on any control interaction so the host resets its auto-hide timer.
     var onInteract: () -> Void = {}
 
+    private var chapters: [Chapter] {
+        _ = playback.state
+        return playback.chapters
+    }
+
     var body: some View {
         VStack(spacing: 10) {
-            Scrubber(coordinator: playback.coordinator, timemodel: playback.coordinator.timemodel, onInteract: onInteract)
-            HStack(spacing: 18) {
+            Scrubber(
+                coordinator: playback.coordinator,
+                timemodel: playback.coordinator.timemodel,
+                chapters: chapters,
+                playbackRate: playback.coordinator.playbackRate,
+                onInteract: onInteract
+            )
+            HStack(spacing: 16) {
                 Button { onInteract(); playback.coordinator.skip(interval: -10) } label: { Image(systemName: "gobackward.10") }
                 Button { onInteract(); playback.togglePlayPause() } label: {
                     Image(systemName: playback.state.isPlaying ? "pause.fill" : "play.fill")
                 }
                 .font(.title)
                 Button { onInteract(); playback.coordinator.skip(interval: 30) } label: { Image(systemName: "goforward.30") }
-                if let next = library.next(after: item), let onNextEpisode {
+                if let next = playback.knownNextEpisode(after: item, library: library), let onNextEpisode {
                     Button { onInteract(); onNextEpisode() } label: { Image(systemName: "forward.end.fill") }
                         .help("Next: \(next.episodeCode) · \(next.title)")
                 }
@@ -199,11 +286,15 @@ struct TransportBar: View {
                 }
                 if playback.state == .buffering { ProgressView().controlSize(.small) }
                 Spacer()
+                if !chapters.isEmpty {
+                    ChaptersMenu(chapters: chapters, coordinator: playback.coordinator, timemodel: playback.coordinator.timemodel, onInteract: onInteract)
+                }
                 AudioTrackMenu(playback: playback, onInteract: onInteract)
                 BassLevelMenu()
                 SubtitleMenu(model: playback.coordinator.subtitleModel, coordinator: playback.coordinator, externalURLs: item.subtitleURLs, onInteract: onInteract)
-                SubtitleSizeMenu()
+                SubtitleStyleMenu(showStereoDepth: onScreenSettings == nil, onInteract: onInteract)
                 speedMenu
+                sleepTimerMenu
                 Divider().frame(height: 24)
                 StereoPickerMenu(item: item)
                 if onScreenSettings == nil {
@@ -233,6 +324,47 @@ struct TransportBar: View {
         } label: {
             Image(systemName: playback.coordinator.playbackRate == 1 ? "gauge.with.dots.needle.50percent" : "gauge.with.dots.needle.67percent")
         }
+        .help("Playback speed")
+    }
+
+    private var sleepTimerActive: Bool {
+        library.sleepTimerEnd != nil || playback.stopAfterCurrentItem
+    }
+
+    private var sleepTimerMenu: some View {
+        Menu {
+            Button {
+                onInteract()
+                library.sleepTimerEnd = nil
+                playback.stopAfterCurrentItem = false
+            } label: {
+                if !sleepTimerActive { Label("Off", systemImage: "checkmark") } else { Text("Off") }
+            }
+            Button {
+                onInteract()
+                library.sleepTimerEnd = nil
+                playback.stopAfterCurrentItem = true
+            } label: {
+                if playback.stopAfterCurrentItem { Label("End of episode", systemImage: "checkmark") } else { Text("End of episode") }
+            }
+            Divider()
+            ForEach([30, 60, 90], id: \.self) { mins in
+                Button {
+                    onInteract()
+                    playback.stopAfterCurrentItem = false
+                    library.sleepTimerEnd = Date().addingTimeInterval(Double(mins * 60))
+                } label: {
+                    Text("\(mins) min")
+                }
+            }
+            if let end = library.sleepTimerEnd, end > Date() {
+                Divider()
+                Text("Stops at \(end.formatted(date: .omitted, time: .shortened))")
+            }
+        } label: {
+            Image(systemName: sleepTimerActive ? "moon.zzz.fill" : "moon.zzz")
+        }
+        .help("Sleep timer")
     }
 }
 
@@ -255,6 +387,7 @@ struct PlaybackPromptPill: View {
     @ObservedObject var session: FFmpegSession
     var onNextEpisode: (() -> Void)? = nil
     @EnvironmentObject private var library: LibraryStore
+    @EnvironmentObject private var playback: PlaybackController
 
     var body: some View {
         if session.activeIntroEnd != nil {
@@ -272,7 +405,8 @@ struct PlaybackPromptPill: View {
             }
             .padding(.horizontal, 14).padding(.vertical, 10)
             .glassBackgroundEffect()
-        } else if session.inCreditsOrEnding, let onNextEpisode, let next = library.next(after: item) {
+        } else if session.inCreditsOrEnding, let onNextEpisode,
+                  let next = playback.knownNextEpisode(after: item, library: library) {
             HStack(spacing: 10) {
                 Button { onNextEpisode() } label: {
                     Label("Next: \(next.episodeCode)", systemImage: "forward.end.fill")
@@ -309,28 +443,29 @@ struct PacingProbe: View {
     }
 }
 
-/// Bass tap / backend / Dolby Vision summary.
-struct BassStatusChip: View {
-    @ObservedObject var session: FFmpegSession
+private struct ChaptersMenu: View {
+    let chapters: [Chapter]
+    let coordinator: KSVideoPlayer.Coordinator
+    @ObservedObject var timemodel: ControllerTimeModel
+    var onInteract: () -> Void = {}
 
     var body: some View {
-        HStack(spacing: 8) {
-            Image(systemName: session.tapInstalled ? "waveform" : "waveform.slash")
-            BassTapLabel(installed: session.tapInstalled, audioFormat: session.audioFormat, meter: session.bassMeter)
-            Text("·")
-            Text(session.backendName)
-            if let dv = session.doviStatus { Text("·"); Text(dv) }
-            if session.mvcStereo { Text("·"); Text("3D MVC") }
-            if session.sponsorSkips > 0 { Text("·"); Text("Skipped \(session.sponsorSkips)") }
+        let now = Double(timemodel.currentTime)
+        Menu {
+            ForEach(Array(chapters.enumerated()), id: \.offset) { idx, ch in
+                let active = now >= ch.start && (now < ch.end || idx == chapters.count - 1)
+                let label = "\(Scrubber.clock(Int(max(0, ch.start)))) · \(ch.title.isEmpty ? "Chapter \(idx + 1)" : ch.title)"
+                Button {
+                    onInteract()
+                    coordinator.seek(time: ch.start)
+                } label: {
+                    if active { Label(label, systemImage: "checkmark") } else { Text(label) }
+                }
+            }
+        } label: {
+            Image(systemName: "list.bullet")
         }
-        .font(.caption)
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .background(.regularMaterial, in: Capsule())
-        .foregroundStyle(session.tapInstalled ? .green : .secondary)
-        .allowsHitTesting(false)
-        .accessibilityElement(children: .combine)
-        .accessibilityIdentifier("statusChip")
+        .help("Chapters")
     }
 }
 
@@ -366,6 +501,227 @@ private struct AudioTrackMenu: View {
     }
 
     private func label(_ t: MediaPlayerTrack) -> String { TrackLabel.audio(t) }
+}
+
+/// Subtitle picker + live timing delay controls: embedded tracks (from the file) and external files.
+private struct SubtitleMenu: View {
+    @ObservedObject var model: SubtitleModel
+    let coordinator: KSVideoPlayer.Coordinator
+    var externalURLs: [URL] = []
+    var onInteract: () -> Void = {}
+    @State private var delayRev = 0
+
+    private var delayText: String {
+        _ = delayRev
+        let d = model.subtitleDelay
+        if abs(d) < 0.01 { return "0.0 s" }
+        return String(format: "%+.1f s", d)
+    }
+
+    var body: some View {
+        let _ = delayRev
+        Menu {
+            Button { select(nil) } label: {
+                if model.selectedSubtitleInfo == nil { Label("Off", systemImage: "checkmark") } else { Text("Off") }
+            }
+            if model.subtitleInfos.isEmpty { Text("No subtitles found") }
+            ForEach(model.subtitleInfos, id: \.subtitleID) { info in
+                Button { select(info) } label: {
+                    if model.selectedSubtitleInfo?.subtitleID == info.subtitleID {
+                        Label(name(info), systemImage: "checkmark")
+                    } else {
+                        Text(name(info))
+                    }
+                }
+            }
+            Divider()
+            Menu("Timing (\(delayText))") {
+                Button("−0.5 s (earlier)") { adjustDelay(by: -0.5) }
+                Button("−0.1 s") { adjustDelay(by: -0.1) }
+                Button("Reset (0.0 s)") { setDelay(0) }
+                    .disabled(abs(model.subtitleDelay) < 0.01)
+                Button("+0.1 s") { adjustDelay(by: 0.1) }
+                Button("+0.5 s (later)") { adjustDelay(by: 0.5) }
+            }
+            Divider()
+            Button { rescan() } label: { Label("Rescan tracks", systemImage: "arrow.clockwise") }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: model.selectedSubtitleInfo == nil ? "captions.bubble" : "captions.bubble.fill")
+                if abs(model.subtitleDelay) >= 0.05 {
+                    Text(delayText).font(.caption2.monospacedDigit())
+                }
+            }
+        }
+        .help("Subtitles & timing")
+    }
+
+    private func adjustDelay(by delta: Double) {
+        let next = ((model.subtitleDelay + delta) * 10).rounded() / 10
+        setDelay(next)
+    }
+
+    private func setDelay(_ value: Double) {
+        onInteract()
+        model.subtitleDelay = value
+        delayRev &+= 1
+        model.objectWillChange.send()
+        if let t = coordinator.playerLayer?.player.currentPlaybackTime {
+            _ = model.subtitle(currentTime: t)
+        }
+        DiagLog.log(String(format: "subtitle delay → %+.1f s", value), "player")
+    }
+
+    private func name(_ info: any SubtitleInfo) -> String {
+        if let t = info as? FFmpegAssetTrack { return TrackLabel.subtitle(t) }
+        return String(info.name.prefix(30))
+    }
+
+    /// Re-collect embedded tracks from the player and the server's external files.
+    private func rescan() {
+        let before = model.subtitleInfos.count
+        if let ds = coordinator.playerLayer?.player.subtitleDataSouce { model.addSubtitle(dataSouce: ds) }
+        if !externalURLs.isEmpty { model.addSubtitle(dataSouce: URLSubtitleDataSouce(urls: externalURLs)) }
+        let embedded = coordinator.playerLayer?.player.tracks(mediaType: .subtitle).count ?? 0
+        DiagLog.log("subtitle rescan: \(before) → \(model.subtitleInfos.count) (player reports \(embedded) subtitle tracks, \(externalURLs.count) external)", "player")
+    }
+
+    private func select(_ info: (any SubtitleInfo)?) {
+        onInteract()
+        // Select on the player BEFORE setting selectedSubtitleInfo: setting selectedSubtitleInfo
+        // flips track.isEnabled = true, which would make MEPlayerItem.select(track:) return early
+        // without seeking to re-demux discarded image-subtitle (PGS/VobSub) packets.
+        if let track = info as? MediaPlayerTrack {
+            coordinator.playerLayer?.player.select(track: track)
+        }
+        model.selectedSubtitleInfo = info
+        DiagLog.log("subtitle → \(info?.name ?? "off")", "player")
+    }
+}
+
+/// Seek bar bound to KSPlayer's coarse (1 s) time model; seeks on release.
+/// Supports chapter tick marks, active chapter label, and tap-to-toggle remaining / "Ends at" time.
+struct Scrubber: View {
+    let coordinator: KSVideoPlayer.Coordinator
+    @ObservedObject var timemodel: ControllerTimeModel
+    var chapters: [Chapter] = []
+    var playbackRate: Float = 1.0
+    var onInteract: () -> Void = {}
+    @AppStorage("player.showRemaining") private var showRemaining = false
+    @State private var dragging = false
+    @State private var dragValue: Double = 0
+
+    private var currentSec: Int {
+        dragging ? Int(dragValue) : timemodel.currentTime
+    }
+
+    private var activeChapterTitle: String? {
+        guard !chapters.isEmpty else { return nil }
+        let t = Double(currentSec)
+        if let ch = chapters.first(where: { t >= $0.start && t < $0.end }) ?? chapters.last(where: { t >= $0.start }) {
+            let trimmed = ch.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        return nil
+    }
+
+    private var rightTimeText: String {
+        let total = max(0, timemodel.totalTime)
+        guard showRemaining, total > 0 else {
+            return Self.clock(total)
+        }
+        let rem = max(0, total - currentSec)
+        let rate = Double(max(0.25, playbackRate))
+        let end = Date().addingTimeInterval(Double(rem) / rate)
+        let endStr = end.formatted(date: .omitted, time: .shortened)
+        return "−\(Self.clock(rem)) · Ends at \(endStr)"
+    }
+
+    var body: some View {
+        VStack(spacing: 4) {
+            if let title = activeChapterTitle {
+                HStack {
+                    Text(title)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Spacer()
+                }
+            }
+            HStack(spacing: 12) {
+                Text(Self.clock(currentSec)).monospacedDigit()
+                ZStack {
+                    Slider(value: Binding(
+                        get: { dragging ? dragValue : Double(timemodel.currentTime) },
+                        set: { dragValue = $0; onInteract() }
+                    ), in: 0...Double(max(1, timemodel.totalTime))) { editing in
+                        if editing { dragValue = Double(timemodel.currentTime) }
+                        dragging = editing
+                        onInteract()
+                        if !editing { coordinator.seek(time: dragValue) }
+                    }
+                    if !chapters.isEmpty && timemodel.totalTime > 0 {
+                        GeometryReader { geo in
+                            let total = Double(timemodel.totalTime)
+                            ForEach(Array(chapters.enumerated()), id: \.offset) { _, ch in
+                                if ch.start > 1 && ch.start < total - 1 {
+                                    let frac = CGFloat(ch.start / total)
+                                    Capsule()
+                                        .fill(.white.opacity(0.65))
+                                        .frame(width: 2, height: 10)
+                                        .position(x: 12 + frac * max(1, geo.size.width - 24), y: geo.size.height / 2)
+                                }
+                            }
+                        }
+                        .allowsHitTesting(false)
+                    }
+                }
+                Button {
+                    onInteract()
+                    showRemaining.toggle()
+                } label: {
+                    Text(rightTimeText).monospacedDigit().foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("Toggle remaining time")
+            }
+            .font(.callout)
+        }
+    }
+
+    static func clock(_ s: Int) -> String {
+        let clamped = max(0, s)
+        let h = clamped / 3600, m = (clamped % 3600) / 60, sec = clamped % 60
+        return h > 0 ? String(format: "%d:%02d:%02d", h, m, sec) : String(format: "%d:%02d", m, sec)
+    }
+}
+#endif
+
+// MARK: - Shared across visionOS & tvOS
+
+/// Bass tap / backend / Dolby Vision summary.
+struct BassStatusChip: View {
+    @ObservedObject var session: FFmpegSession
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: session.tapInstalled ? "waveform" : "waveform.slash")
+            BassTapLabel(installed: session.tapInstalled, audioFormat: session.audioFormat, meter: session.bassMeter)
+            Text("·")
+            Text(session.backendName)
+            if let dv = session.doviStatus { Text("·"); Text(dv) }
+            if session.mvcStereo { Text("·"); Text("3D MVC") }
+            if session.sponsorSkips > 0 { Text("·"); Text("Skipped \(session.sponsorSkips)") }
+        }
+        .font(.caption)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(.regularMaterial, in: Capsule())
+        .foregroundStyle(session.tapInstalled ? .green : .secondary)
+        .allowsHitTesting(false)
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("statusChip")
+    }
 }
 
 /// Short, single-line track names for menus. Menu rows on visionOS are narrow, so these stay
@@ -455,151 +811,10 @@ enum TrackLabel {
         default: return "\(n)ch"
         }
     }
-}
-
-/// Subtitle picker: embedded tracks (from the file) and external files (from the server).
-private struct SubtitleMenu: View {
-    @ObservedObject var model: SubtitleModel
-    let coordinator: KSVideoPlayer.Coordinator
-    var externalURLs: [URL] = []
-    var onInteract: () -> Void = {}
-
-    var body: some View {
-        Menu {
-            Button { select(nil) } label: {
-                if model.selectedSubtitleInfo == nil { Label("Off", systemImage: "checkmark") } else { Text("Off") }
-            }
-            if model.subtitleInfos.isEmpty { Text("No subtitles found") }
-            ForEach(model.subtitleInfos, id: \.subtitleID) { info in
-                Button { select(info) } label: {
-                    if model.selectedSubtitleInfo?.subtitleID == info.subtitleID {
-                        Label(name(info), systemImage: "checkmark")
-                    } else {
-                        Text(name(info))
-                    }
-                }
-            }
-            Divider()
-            Button { rescan() } label: { Label("Rescan tracks", systemImage: "arrow.clockwise") }
-        } label: {
-            Image(systemName: model.selectedSubtitleInfo == nil ? "captions.bubble" : "captions.bubble.fill")
-        }
-        .help("Subtitles")
-    }
-
-    private func name(_ info: any SubtitleInfo) -> String {
-        if let t = info as? FFmpegAssetTrack { return TrackLabel.subtitle(t) }
-        return String(info.name.prefix(30))
-    }
-
-    /// Re-collect embedded tracks from the player and the server's external files.
-    private func rescan() {
-        let before = model.subtitleInfos.count
-        if let ds = coordinator.playerLayer?.player.subtitleDataSouce { model.addSubtitle(dataSouce: ds) }
-        if !externalURLs.isEmpty { model.addSubtitle(dataSouce: URLSubtitleDataSouce(urls: externalURLs)) }
-        let embedded = coordinator.playerLayer?.player.tracks(mediaType: .subtitle).count ?? 0
-        DiagLog.log("subtitle rescan: \(before) → \(model.subtitleInfos.count) (player reports \(embedded) subtitle tracks, \(externalURLs.count) external)", "player")
-    }
-
-    private func select(_ info: (any SubtitleInfo)?) {
-        onInteract()
-        // Select on the player BEFORE setting selectedSubtitleInfo: setting selectedSubtitleInfo
-        // flips track.isEnabled = true, which would make MEPlayerItem.select(track:) return early
-        // without seeking to re-demux discarded image-subtitle (PGS/VobSub) packets.
-        if let track = info as? MediaPlayerTrack {
-            coordinator.playerLayer?.player.select(track: track)
-        }
-        model.selectedSubtitleInfo = info
-        DiagLog.log("subtitle → \(info?.name ?? "off")", "player")
-    }
-}
-
-/// Draws the current subtitle cue(s). `base` is the point size at 100 %; the user's
-/// "Subtitle size" setting scales it (shared by the window and the cinema screen).
-struct SubtitleOverlay: View {
-    @ObservedObject var model: SubtitleModel
-    var base: CGFloat = 26
-    @AppStorage(SubtitleSize.key) private var scalePercent: Int = 100
-
-    private var fontSize: CGFloat { base * CGFloat(scalePercent) / 100 }
-
-    var body: some View {
-        VStack(spacing: 6) {
-            Spacer(minLength: 0)
-            ForEach(model.parts) { part in
-                if let image = part.image {
-                    Image(uiImage: image).resizable().scaledToFit().frame(maxHeight: fontSize * 5)
-                } else if let text = part.text {
-                    // Plain string: the parsed cue carries its own font attributes (KSPlayer's
-                    // textFontSize / ASS styles), which would override the size chosen here.
-                    Text(text.string)
-                        .font(.system(size: fontSize, weight: .medium))
-                        .multilineTextAlignment(.center)
-                        .foregroundStyle(.white)
-                        .shadow(color: .black.opacity(0.9), radius: 3, x: 0, y: 1)
-                        .shadow(color: .black.opacity(0.9), radius: 1, x: 0, y: 0)
-                        .padding(.horizontal, 12).padding(.vertical, 4)
-                        .background(.black.opacity(0.35), in: RoundedRectangle(cornerRadius: 8))
-                }
-            }
-        }
-        .padding(.horizontal, 60)
-        .allowsHitTesting(false)
-    }
-}
-
-/// The user's subtitle size, in percent of the default. Stored once, read everywhere.
-enum SubtitleSize {
-    static let key = "subtitle.sizePercent"
-    static let options = [60, 80, 100, 125, 150, 200]
-}
-
-/// "Aa" menu: pick the subtitle size.
-struct SubtitleSizeMenu: View {
-    @AppStorage(SubtitleSize.key) private var scalePercent: Int = 100
-
-    var body: some View {
-        Menu {
-            Picker("Subtitle size", selection: $scalePercent) {
-                ForEach(SubtitleSize.options, id: \.self) { p in
-                    Text(p == 100 ? "Normal" : "\(p) %").tag(p)
-                }
-            }
-        } label: {
-            Image(systemName: "textformat.size")
-        }
-        .help("Subtitle size")
-    }
-}
-
-/// Seek bar bound to KSPlayer's coarse (1 s) time model; seeks on release.
-struct Scrubber: View {
-    let coordinator: KSVideoPlayer.Coordinator
-    @ObservedObject var timemodel: ControllerTimeModel
-    var onInteract: () -> Void = {}
-    @State private var dragging = false
-    @State private var dragValue: Double = 0
-
-    var body: some View {
-        HStack(spacing: 12) {
-            Text(Self.clock(dragging ? Int(dragValue) : timemodel.currentTime)).monospacedDigit()
-            Slider(value: Binding(
-                get: { dragging ? dragValue : Double(timemodel.currentTime) },
-                set: { dragValue = $0; onInteract() }
-            ), in: 0...Double(max(1, timemodel.totalTime))) { editing in
-                if editing { dragValue = Double(timemodel.currentTime) }
-                dragging = editing
-                onInteract()
-                if !editing { coordinator.seek(time: dragValue) }
-            }
-            Text(Self.clock(timemodel.totalTime)).monospacedDigit().foregroundStyle(.secondary)
-        }
-        .font(.callout)
-    }
 
     static func clock(_ s: Int) -> String {
-        let h = s / 3600, m = (s % 3600) / 60, sec = s % 60
+        let clamped = max(0, s)
+        let h = clamped / 3600, m = (clamped % 3600) / 60, sec = clamped % 60
         return h > 0 ? String(format: "%d:%02d:%02d", h, m, sec) : String(format: "%d:%02d", m, sec)
     }
 }
-#endif
