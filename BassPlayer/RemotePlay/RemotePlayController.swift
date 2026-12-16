@@ -21,7 +21,13 @@ final class RemotePlayController: ObservableObject {
     }
 
     @Published private(set) var consoles: [PSConsole] = []
-    @Published var settings: RemotePlaySettings { didSet { saveSettings(); input.touchesEnabled = settings.touchpadTouches } }
+    @Published var settings: RemotePlaySettings {
+        didSet {
+            saveSettings()
+            input.touchesEnabled = settings.touchpadTouches
+            input.triggerEffectsEnabled = settings.dualSenseEffects
+        }
+    }
     /// Last account ID typed or received, offered for the next pairing.
     @Published var accountIDText: String { didSet { UserDefaults.standard.set(accountIDText, forKey: "rp.accountID") } }
     @Published private(set) var hostStates: [UUID: Chiaki.HostState] = [:]
@@ -30,9 +36,54 @@ final class RemotePlayController: ObservableObject {
     @Published private(set) var state: StreamState = .idle
     @Published private(set) var activeConsole: PSConsole?
     @Published private(set) var controllerName: String?
+    @Published private(set) var controllerBatteryPercent: Int?
+    @Published private(set) var controllerLowBattery = false
+    @Published var showStats: Bool { didSet { UserDefaults.standard.set(showStats, forKey: "rp.showStats") } }
+    @Published var combosEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(combosEnabled, forKey: "rp.combos")
+            input.combosEnabled = combosEnabled
+        }
+    }
+    @Published var rumbleStrength: Double {
+        didSet {
+            UserDefaults.standard.set(rumbleStrength, forKey: "rp.rumbleStrength")
+            input.rumbleStrength = Float(rumbleStrength)
+        }
+    }
+    @Published var triggerStrength: Double {
+        didSet {
+            UserDefaults.standard.set(triggerStrength, forKey: "rp.triggerStrength")
+            input.triggerStrength = Float(triggerStrength)
+        }
+    }
+    @Published var separateSubLevel: Bool {
+        didSet {
+            UserDefaults.standard.set(separateSubLevel, forKey: "rp.separateSubLevel")
+            if state.isActive {
+                if separateSubLevel { applyGamingSubIfNeeded() } else { restoreMovieSubIfNeeded() }
+            }
+        }
+    }
+    @Published var gamingSubLevelDb: Double {
+        didSet {
+            let clamped = max(-12.0, min(12.0, gamingSubLevelDb.isFinite ? gamingSubLevelDb : 0))
+            if gamingSubLevelDb != clamped { gamingSubLevelDb = clamped }
+            UserDefaults.standard.set(clamped, forKey: "rp.subLevelDb")
+            if savedMovieSub != nil { BassLinkHolder.shared?.levelDb = clamped }
+        }
+    }
+    @Published var gamingSubMuted: Bool {
+        didSet {
+            UserDefaults.standard.set(gamingSubMuted, forKey: "rp.subMuted")
+            if savedMovieSub != nil { BassLinkHolder.shared?.muted = gamingSubMuted }
+        }
+    }
     @Published var loginPinRequest: LoginPinRequest?
     /// True while the stream is shown on the cinema screen instead of its window.
     @Published var cinemaShowing = false
+    /// Invoked on MainActor when the DualSense L3+R3 combo triggers a cinema screen recentre.
+    var onRecentreCinema: (() -> Void)?
     /// Fast-changing numbers live in their own object so only the stats label redraws.
     let stats = RemotePlayStats()
 
@@ -49,6 +100,7 @@ final class RemotePlayController: ObservableObject {
     let frameSink = RemotePlayFrameSink()
     private var statsTimer: Timer?
     private var connectTask: Task<Void, Never>?
+    private var savedMovieSub: (levelDb: Double, muted: Bool)?
 
     private init() {
         let d = UserDefaults.standard
@@ -58,6 +110,14 @@ final class RemotePlayController: ObservableObject {
             settings = RemotePlaySettings()
         }
         accountIDText = d.string(forKey: "rp.accountID") ?? ""
+        showStats = d.bool(forKey: "rp.showStats")
+        combosEnabled = d.object(forKey: "rp.combos") as? Bool ?? true
+        rumbleStrength = d.object(forKey: "rp.rumbleStrength") as? Double ?? 1.0
+        triggerStrength = d.object(forKey: "rp.triggerStrength") as? Double ?? 1.0
+        separateSubLevel = d.bool(forKey: "rp.separateSubLevel")
+        let savedGamingSub = d.object(forKey: "rp.subLevelDb") as? Double ?? 0
+        gamingSubLevelDb = max(-12.0, min(12.0, savedGamingSub.isFinite ? savedGamingSub : 0))
+        gamingSubMuted = d.bool(forKey: "rp.subMuted")
         consoles = RemotePlayVault.load()
         if DemoData.isEnabled, consoles.isEmpty {
             consoles = [PSConsole(name: "PS5", host: "192.168.0.50", isPS5: true, nickname: "PS5-Living-Room",
@@ -67,8 +127,22 @@ final class RemotePlayController: ObservableObject {
             hostStates[consoles[0].id] = .ready
             hostStates[consoles[1].id] = .standby
         }
+        input.touchesEnabled = settings.touchpadTouches
+        input.triggerEffectsEnabled = settings.dualSenseEffects
+        input.combosEnabled = combosEnabled
+        input.rumbleStrength = Float(rumbleStrength)
+        input.triggerStrength = Float(triggerStrength)
         input.onControllerChange = { [weak self] name in
             Task { @MainActor in self?.controllerName = name }
+        }
+        input.onRecentre = { [weak self] in
+            Task { @MainActor in self?.onRecentreCinema?() }
+        }
+        input.onBatteryChange = { [weak self] percent, isLow in
+            Task { @MainActor in
+                self?.controllerBatteryPercent = percent
+                self?.controllerLowBattery = isLow
+            }
         }
     }
 
@@ -259,6 +333,9 @@ final class RemotePlayController: ObservableObject {
         input.motionEnabled = settings.motion
         input.triggerEffectsEnabled = settings.dualSenseEffects
         input.touchesEnabled = settings.touchpadTouches
+        input.combosEnabled = combosEnabled
+        input.rumbleStrength = Float(rumbleStrength)
+        input.triggerStrength = Float(triggerStrength)
 
         let config = ChiakiSession.Config(console: console, settings: settings)
         do {
@@ -287,6 +364,7 @@ final class RemotePlayController: ObservableObject {
         guard self.session === session else { return }
         input.start(session: session)
         if let link = BassLinkHolder.shared, link.state == .off { link.start() }
+        applyGamingSubIfNeeded()
         startStatsTimer()
         DiagLog.log("session started with \(console.displayName): \(settings.resolution.label) \(settings.fps60 ? 60 : 30) fps \(settings.codec.label)", "rp")
     }
@@ -295,6 +373,7 @@ final class RemotePlayController: ObservableObject {
         switch e {
         case .connected:
             state = .streaming
+            applyGamingSubIfNeeded()
             DiagLog.log("streaming", "rp")
         case .loginPinRequested(let incorrect):
             loginPinRequest = LoginPinRequest(incorrect: incorrect)
@@ -324,6 +403,7 @@ final class RemotePlayController: ObservableObject {
         cinemaShowing = false
         frameSink.setCinema(false)
         teardown()
+        restoreMovieSubIfNeeded()
         state = .idle
     }
 
@@ -331,20 +411,52 @@ final class RemotePlayController: ObservableObject {
         session?.sleepConsole()
     }
 
-    /// Send a momentary PS-button press (for the on-screen button; visionOS reserves the
-    /// controller's own PS/Home button for its system menu).
-    func pressPS() {
-        input.pulsePS()
+    /// Sends the sleep command, waits briefly so it transmits, then disconnects cleanly.
+    func disconnectAndSleep() async {
+        sleepConsole()
+        try? await Task.sleep(nanoseconds: 400_000_000)
+        disconnect()
+    }
+
+    /// Send a momentary PS-button press (short tap, or long hold for Control Center / power menu).
+    /// visionOS reserves the controller's own PS/Home button for its system menu.
+    func pressPS(long: Bool = false) {
+        input.pulsePS(long: long)
+    }
+
+    func swipeTouchpad(_ direction: TouchpadSwipeDirection) {
+        input.swipeTouchpad(direction: direction)
     }
 
     func requestKeyframe() {
         session?.requestKeyframe()
     }
 
+    private func applyGamingSubIfNeeded() {
+        guard separateSubLevel, savedMovieSub == nil, let link = BassLinkHolder.shared else { return }
+        savedMovieSub = (link.levelDb, link.muted)
+        link.levelDb = gamingSubLevelDb
+        link.muted = gamingSubMuted
+        DiagLog.log("applied gaming sub preset: \(BassLink.levelLabel(gamingSubLevelDb)), muted=\(gamingSubMuted)", "rp")
+    }
+
+    private func restoreMovieSubIfNeeded() {
+        guard let saved = savedMovieSub else { return }
+        savedMovieSub = nil
+        if let link = BassLinkHolder.shared {
+            link.levelDb = saved.levelDb
+            link.muted = saved.muted
+            DiagLog.log("restored movie sub level: \(BassLink.levelLabel(saved.levelDb)), muted=\(saved.muted)", "rp")
+        }
+    }
+
     private func teardown() {
         statsTimer?.invalidate()
         statsTimer = nil
         input.stop()
+        controllerBatteryPercent = nil
+        controllerLowBattery = false
+        restoreMovieSubIfNeeded()
         let session = self.session
         let audio = self.audio
         let decoder = self.decoder
@@ -374,6 +486,7 @@ final class RemotePlayController: ObservableObject {
     }
 
     private func tickStats() {
+        input.refreshBattery()
         guard let decoder = self.decoder else { return }
         let s = decoder.stats
         let fps = s.decoded - lastDecoded

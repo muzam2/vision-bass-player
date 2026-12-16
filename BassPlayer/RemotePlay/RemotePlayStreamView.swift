@@ -10,17 +10,19 @@ import UIKit
 /// the cinema screen.
 struct RemotePlayStreamView: View {
     @ObservedObject private var rp = RemotePlayController.shared
-    @AppStorage("rp.showStats") private var showStats = false
     @State private var loginPin = ""
     @State private var showPicture = false
+    @State private var confirmDisconnect = false
+    @State private var lowBatteryDismissed = false
     #if os(visionOS)
     @EnvironmentObject private var immersive: ImmersiveScreenModel
     @Environment(\.openImmersiveSpace) private var openSpace
     @Environment(\.dismissWindow) private var dismissWindow
     @State private var scene: UIWindowScene?
+    #else
+    @Environment(\.dismiss) private var dismiss
     #endif
     #if os(tvOS)
-    @Environment(\.dismiss) private var dismiss
     @State private var showControls = false
     #endif
 
@@ -30,9 +32,12 @@ struct RemotePlayStreamView: View {
             RemotePlayLayerView(sink: rp.frameSink)
                 .aspectRatio(16.0 / 9.0, contentMode: .fit)
             overlay
-            if showStats { statsOverlay }
+            if rp.showStats { statsOverlay }
         }
         .ignoresSafeArea()
+        .onChange(of: rp.controllerLowBattery) { _, isLow in
+            if !isLow { lowBatteryDismissed = false }
+        }
         #if os(visionOS)
         .handlesGameControllerEvents(matching: .gamepad)
         .ornament(attachmentAnchor: .scene(.bottom)) { controls.padding(12).glassBackgroundEffect() }
@@ -59,6 +64,8 @@ struct RemotePlayStreamView: View {
         .onExitCommand {
             if showControls {
                 showControls = false
+            } else if rp.state == .streaming {
+                confirmDisconnect = true
             } else {
                 rp.disconnect()
                 dismiss()
@@ -86,6 +93,19 @@ struct RemotePlayStreamView: View {
             Button("Cancel", role: .cancel) { rp.disconnect() }
         } message: {
             Text(rp.loginPinRequest?.incorrect == true ? "That passcode was wrong. Try again." : "The user on the console has a login passcode.")
+        }
+        .confirmationDialog("End Remote Play?", isPresented: $confirmDisconnect, titleVisibility: .visible) {
+            Button("Disconnect", role: .destructive) {
+                rp.disconnect()
+                close()
+            }
+            Button("Put PS5 in Rest Mode & Disconnect") {
+                Task {
+                    await rp.disconnectAndSleep()
+                    close()
+                }
+            }
+            Button("Cancel", role: .cancel) {}
         }
     }
 
@@ -124,6 +144,29 @@ struct RemotePlayStreamView: View {
                     Spacer()
                 }
                 .padding(.top, 24)
+            } else if rp.controllerLowBattery, !lowBatteryDismissed {
+                VStack {
+                    HStack(spacing: 10) {
+                        Image(systemName: "battery.25")
+                            .foregroundStyle(.orange)
+                        Text("Controller battery low\(rp.controllerBatteryPercent.map { " (\($0)%)" } ?? "")")
+                            .font(.callout.weight(.medium))
+                            .foregroundStyle(.white)
+                        Button {
+                            lowBatteryDismissed = true
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Dismiss low battery warning")
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(.black.opacity(0.72), in: Capsule())
+                    Spacer()
+                }
+                .padding(.top, 24)
             }
         }
     }
@@ -147,19 +190,53 @@ struct RemotePlayStreamView: View {
             } label: { Label("Cinema", systemImage: "rectangle.inset.filled.on.rectangle") }
                 .disabled(rp.state != .streaming || immersive.isOpen)
             #endif
-            Button { rp.pressPS() } label: { Label("PS", systemImage: "house.fill") }
-                .disabled(rp.state != .streaming)
+            Menu {
+                Button { rp.pressPS(long: false) } label: {
+                    Label("PS button (short)", systemImage: "house.fill")
+                }
+                Button { rp.pressPS(long: true) } label: {
+                    Label("PS button (hold — Power/Control Center)", systemImage: "power.circle")
+                }
+            } label: {
+                Label("PS", systemImage: "house.fill")
+            } primaryAction: {
+                rp.pressPS(long: false)
+            }
+            .disabled(rp.state != .streaming)
+            Menu {
+                ForEach(TouchpadSwipeDirection.allCases) { dir in
+                    Button { rp.swipeTouchpad(dir) } label: {
+                        Label(dir.label, systemImage: dir.systemImage)
+                    }
+                }
+            } label: {
+                Label("Swipe", systemImage: "hand.draw")
+            }
+            .disabled(rp.state != .streaming)
             Button { showPicture.toggle() } label: { Label("Picture", systemImage: "slider.horizontal.3") }
                 #if os(visionOS)
                 .popover(isPresented: $showPicture) { PictureAdjustmentPanel().frame(width: 440).padding(24) }
                 #endif
             BassLevelMenu()
-            Button { showStats.toggle() } label: { Label("Stats", systemImage: "chart.bar") }
-            Button { rp.sleepConsole() } label: { Label("Rest mode", systemImage: "moon.fill") }
-                .disabled(rp.state != .streaming)
-            Button(role: .destructive) { rp.disconnect(); close() } label: { Label("Disconnect", systemImage: "xmark.circle") }
+            Button { rp.showStats.toggle() } label: { Label("Stats", systemImage: "chart.bar") }
+            if let pct = rp.controllerBatteryPercent {
+                Label("\(pct)%", systemImage: batterySymbol(for: pct))
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(rp.controllerLowBattery ? .orange : .secondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(.ultraThinMaterial, in: Capsule())
+            }
+            Button(role: .destructive) { confirmDisconnect = true } label: { Label("Disconnect", systemImage: "xmark.circle") }
         }
         .labelStyle(.titleAndIcon)
+    }
+
+    private func batterySymbol(for percent: Int) -> String {
+        if rp.controllerLowBattery || percent <= 35 { return "battery.25" }
+        if percent <= 60 { return "battery.50" }
+        if percent <= 85 { return "battery.75" }
+        return "battery.100"
     }
 
     private var statsOverlay: some View {

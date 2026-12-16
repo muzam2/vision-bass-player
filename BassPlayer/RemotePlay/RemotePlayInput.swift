@@ -3,6 +3,28 @@ import GameController
 import CoreHaptics
 import ChiakiCore
 
+/// Direction for a synthetic DualSense touchpad swipe (works even with resting-finger touches off).
+enum TouchpadSwipeDirection: String, CaseIterable, Identifiable, Sendable {
+    case up, down, left, right
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .up: return "Swipe Up"
+        case .down: return "Swipe Down"
+        case .left: return "Swipe Left"
+        case .right: return "Swipe Right"
+        }
+    }
+    var systemImage: String {
+        switch self {
+        case .up: return "arrow.up"
+        case .down: return "arrow.down"
+        case .left: return "arrow.left"
+        case .right: return "arrow.right"
+        }
+    }
+}
+
 /// Game controller → Remote Play controller state, plus the console's rumble and adaptive
 /// trigger effects back to the controller. A DualSense paired with the headset maps one to one
 /// (touchpad and its click, Create, Options, PS); other extended gamepads get the face buttons,
@@ -18,6 +40,9 @@ final class RemotePlayInput: @unchecked Sendable {
     private var _motionEnabled = false
     private var _triggerEffectsEnabled = true
     private var _touchesEnabled = false
+    private var _combosEnabled = true
+    private var _rumbleStrength: Float = 1.0
+    private var _triggerStrength: Float = 1.0
 
     var motionEnabled: Bool {
         get { queue.sync { _motionEnabled } }
@@ -25,7 +50,16 @@ final class RemotePlayInput: @unchecked Sendable {
     }
     var triggerEffectsEnabled: Bool {
         get { queue.sync { _triggerEffectsEnabled } }
-        set { queue.async { [weak self] in self?._triggerEffectsEnabled = newValue } }
+        set {
+            queue.async { [weak self] in
+                guard let self else { return }
+                self._triggerEffectsEnabled = newValue
+                if !newValue, let ds = self.controller?.extendedGamepad as? GCDualSenseGamepad {
+                    ds.leftTrigger.setModeOff()
+                    ds.rightTrigger.setModeOff()
+                }
+            }
+        }
     }
     /// Forward finger positions on the touchpad. Off: only the touchpad click reaches the console
     /// (a resting thumb made games react on the owner's PS5).
@@ -33,10 +67,65 @@ final class RemotePlayInput: @unchecked Sendable {
         get { queue.sync { _touchesEnabled } }
         set { queue.async { [weak self] in self?._touchesEnabled = newValue } }
     }
+    /// DualSense button combos: Create+Options → PS (hold ≥0.6 s = long press), L3+R3 → recentre.
+    var combosEnabled: Bool {
+        get { queue.sync { _combosEnabled } }
+        set {
+            queue.async { [weak self] in
+                guard let self else { return }
+                self._combosEnabled = newValue
+                if !newValue { self.resetCombosOnQueue() }
+            }
+        }
+    }
+    /// Rumble scaling (`0.0`, `0.5`, `1.0`).
+    var rumbleStrength: Float {
+        get { queue.sync { _rumbleStrength } }
+        set {
+            let clamped = max(0, min(1, newValue))
+            queue.async { [weak self] in
+                guard let self else { return }
+                self._rumbleStrength = clamped
+                if clamped <= 0 { self.rumble?.set(low: 0, high: 0) }
+            }
+        }
+    }
+    /// DualSense adaptive trigger resistance/amplitude scaling (`0.0`, `0.5`, `1.0`).
+    var triggerStrength: Float {
+        get { queue.sync { _triggerStrength } }
+        set {
+            let clamped = max(0, min(1, newValue))
+            queue.async { [weak self] in
+                guard let self else { return }
+                self._triggerStrength = clamped
+                if clamped <= 0, let ds = self.controller?.extendedGamepad as? GCDualSenseGamepad {
+                    ds.leftTrigger.setModeOff()
+                    ds.rightTrigger.setModeOff()
+                }
+            }
+        }
+    }
 
     // Touchpad bookkeeping (chiaki wants a 7-bit id per finger, new id per touch).
     private var nextTouchID: Int8 = 0
     private var touchIDs: [Int8] = [-1, -1]
+
+    // Button-combo and synthetic input state (all confined to `queue`).
+    private var psComboStart: TimeInterval?
+    private var psComboLongFired = false
+    private var psComboLongTimer: DispatchWorkItem?
+    private var psComboSuppressUntilRelease = false
+    private var lastRecentreChord = false
+    private var lastRecentreFire: TimeInterval = 0
+    private var syntheticPSHeld = false
+    private var psPulseToken: UInt64 = 0
+    private var syntheticTouch: rp_touch?
+    private var swipeToken: UInt64 = 0
+
+    // Battery tracking (confined to `queue`).
+    private var lastBatteryPercent: Int?
+    private var lastBatteryLow = false
+    private var hasReportedBattery = false
 
     private var rumble: Rumble?
 
@@ -47,6 +136,16 @@ final class RemotePlayInput: @unchecked Sendable {
     var onControllerChange: ((String?) -> Void)? {
         get { queue.sync { _onControllerChange } }
         set { queue.async { [weak self] in self?._onControllerChange = newValue } }
+    }
+    private var _onRecentre: (() -> Void)?
+    var onRecentre: (() -> Void)? {
+        get { queue.sync { _onRecentre } }
+        set { queue.async { [weak self] in self?._onRecentre = newValue } }
+    }
+    private var _onBatteryChange: ((Int?, Bool) -> Void)?
+    var onBatteryChange: ((Int?, Bool) -> Void)? {
+        get { queue.sync { _onBatteryChange } }
+        set { queue.async { [weak self] in self?._onBatteryChange = newValue } }
     }
 
     init() {}
@@ -93,6 +192,7 @@ final class RemotePlayInput: @unchecked Sendable {
         guard let c = candidate, let pad = c.extendedGamepad else {
             _controllerName = nil
             _onControllerChange?(nil)
+            pollBatteryOnQueue(force: true)
             DiagLog.log("no game controller connected", "rp")
             return
         }
@@ -114,6 +214,7 @@ final class RemotePlayInput: @unchecked Sendable {
         let name = c.vendorName ?? "Controller"
         _controllerName = name
         _onControllerChange?(name)
+        pollBatteryOnQueue(force: true)
         DiagLog.log("controller: \(name)\(pad is GCDualSenseGamepad ? " (DualSense)" : "")\(c.motion != nil ? ", motion" : "")\(c.haptics != nil ? ", haptics" : "")", "rp")
         send(pad)
     }
@@ -132,6 +233,48 @@ final class RemotePlayInput: @unchecked Sendable {
         rumble = nil
         controller = nil
         touchIDs = [-1, -1]
+        resetCombosOnQueue()
+        syntheticPSHeld = false
+        psPulseToken &+= 1
+        syntheticTouch = nil
+        swipeToken &+= 1
+        pollBatteryOnQueue(force: true)
+    }
+
+    private func resetCombosOnQueue() {
+        psComboLongTimer?.cancel()
+        psComboLongTimer = nil
+        psComboStart = nil
+        psComboLongFired = false
+        psComboSuppressUntilRelease = false
+        lastRecentreChord = false
+    }
+
+    /// Reads the attached controller's battery and notifies `onBatteryChange` on MainActor if changed.
+    func refreshBattery() {
+        queue.async { [weak self] in
+            self?.pollBatteryOnQueue(force: false)
+        }
+    }
+
+    private func pollBatteryOnQueue(force: Bool) {
+        let percent: Int?
+        let isLow: Bool
+        if let bat = controller?.battery, bat.batteryLevel >= 0 {
+            let p = max(0, min(100, Int((bat.batteryLevel * 100).rounded())))
+            percent = p
+            isLow = (p <= 15) && (bat.batteryState != .charging && bat.batteryState != .full)
+        } else {
+            percent = nil
+            isLow = false
+        }
+        if force || !hasReportedBattery || percent != lastBatteryPercent || isLow != lastBatteryLow {
+            hasReportedBattery = true
+            lastBatteryPercent = percent
+            lastBatteryLow = isLow
+            let cb = _onBatteryChange
+            DispatchQueue.main.async { cb?(percent, isLow) }
+        }
     }
 
     // MARK: - Controller → console
@@ -141,6 +284,73 @@ final class RemotePlayInput: @unchecked Sendable {
         var s = rp_controller_state()
         var b: UInt32 = 0
         func on(_ pressed: Bool, _ bit: Int) { if pressed { b |= UInt32(bit) } }
+
+        let l3 = pad.leftThumbstickButton?.isPressed ?? false
+        let r3 = pad.rightThumbstickButton?.isPressed ?? false
+        let createPressed = pad.buttonOptions?.isPressed ?? false
+        let optionsPressed = pad.buttonMenu.isPressed
+        var suppressCreateOptions = false
+
+        if _combosEnabled {
+            let now = ProcessInfo.processInfo.systemUptime
+            // Create + Options → PS (short press if released <0.6 s, long press if held ≥0.6 s).
+            let psChord = createPressed && optionsPressed
+            if psChord {
+                suppressCreateOptions = true
+                psComboSuppressUntilRelease = true
+                if let start = psComboStart {
+                    if !psComboLongFired, (now - start) >= 0.6 {
+                        psComboLongTimer?.cancel()
+                        psComboLongTimer = nil
+                        psComboLongFired = true
+                        DiagLog.log("combo Create+Options hold → PS long press", "rp")
+                        pulsePSOnQueue(long: true, emitNow: false)
+                    }
+                } else {
+                    psComboStart = now
+                    psComboLongFired = false
+                    let item = DispatchWorkItem { [weak self] in
+                        guard let self, self._combosEnabled, self.psComboStart != nil, !self.psComboLongFired else { return }
+                        self.psComboLongFired = true
+                        self.psComboLongTimer = nil
+                        DiagLog.log("combo Create+Options hold → PS long press", "rp")
+                        self.pulsePSOnQueue(long: true, emitNow: true)
+                    }
+                    psComboLongTimer?.cancel()
+                    psComboLongTimer = item
+                    queue.asyncAfter(deadline: .now() + 0.6, execute: item)
+                }
+            } else {
+                if let start = psComboStart {
+                    psComboLongTimer?.cancel()
+                    psComboLongTimer = nil
+                    psComboStart = nil
+                    let elapsed = now - start
+                    let alreadyFired = psComboLongFired
+                    psComboLongFired = false
+                    if !alreadyFired {
+                        let isLong = elapsed >= 0.6
+                        DiagLog.log("combo Create+Options → PS \(isLong ? "long" : "short") press", "rp")
+                        pulsePSOnQueue(long: isLong, emitNow: false)
+                    }
+                }
+                if !createPressed && !optionsPressed {
+                    psComboSuppressUntilRelease = false
+                }
+                suppressCreateOptions = psComboSuppressUntilRelease
+            }
+
+            // L3 + R3 → Recentre cinema screen (edge-triggered, 1 s cooldown).
+            let recentreChord = l3 && r3
+            if recentreChord && !lastRecentreChord, (now - lastRecentreFire) >= 1.0 {
+                lastRecentreFire = now
+                DiagLog.log("combo L3+R3 → recentre cinema", "rp")
+                let cb = _onRecentre
+                DispatchQueue.main.async { cb?() }
+            }
+            lastRecentreChord = recentreChord
+        }
+
         on(pad.buttonA.isPressed, Int(RP_BUTTON_CROSS))
         on(pad.buttonB.isPressed, Int(RP_BUTTON_MOON))
         on(pad.buttonX.isPressed, Int(RP_BUTTON_BOX))
@@ -151,11 +361,13 @@ final class RemotePlayInput: @unchecked Sendable {
         on(pad.dpad.down.isPressed, Int(RP_BUTTON_DPAD_DOWN))
         on(pad.leftShoulder.isPressed, Int(RP_BUTTON_L1))
         on(pad.rightShoulder.isPressed, Int(RP_BUTTON_R1))
-        on(pad.leftThumbstickButton?.isPressed ?? false, Int(RP_BUTTON_L3))
-        on(pad.rightThumbstickButton?.isPressed ?? false, Int(RP_BUTTON_R3))
-        on(pad.buttonMenu.isPressed, Int(RP_BUTTON_OPTIONS))
-        on(pad.buttonOptions?.isPressed ?? false, Int(RP_BUTTON_SHARE))
-        on(pad.buttonHome?.isPressed ?? false, Int(RP_BUTTON_PS))
+        on(l3, Int(RP_BUTTON_L3))
+        on(r3, Int(RP_BUTTON_R3))
+        if !suppressCreateOptions {
+            on(optionsPressed, Int(RP_BUTTON_OPTIONS))
+            on(createPressed, Int(RP_BUTTON_SHARE))
+        }
+        on((pad.buttonHome?.isPressed ?? false) || syntheticPSHeld, Int(RP_BUTTON_PS))
         s.l2 = UInt8(max(0, min(255, (pad.leftTrigger.value * 255).rounded())))
         s.r2 = UInt8(max(0, min(255, (pad.rightTrigger.value * 255).rounded())))
         s.left_x = axis(pad.leftThumbstick.xAxis.value)
@@ -174,6 +386,9 @@ final class RemotePlayInput: @unchecked Sendable {
                 s.touches.0 = primary
                 s.touches.1 = secondary
             }
+        }
+        if let st = syntheticTouch {
+            s.touches.0 = st
         }
         s.buttons = b
 
@@ -199,26 +414,86 @@ final class RemotePlayInput: @unchecked Sendable {
         session.setController(&s)
     }
 
-    /// Momentary PS-button press, for the on-screen button. visionOS keeps the controller's
-    /// own PS/Home button for its system menu, so the UI needs a way to reach the PS5. Sends a
-    /// neutral state with only PS held, then releases it; the next real controller event (if any)
-    /// restores the full state.
-    func pulsePS() {
+    /// Momentary PS-button press (120 ms short, or 1100 ms long for Control Center / power menu).
+    /// visionOS keeps the controller's own PS/Home button for its system menu, so the UI and
+    /// Create+Options combo need a way to reach the console.
+    func pulsePS(long: Bool = false) {
         queue.async { [weak self] in
-            self?.sendButtonsOnly(UInt32(RP_BUTTON_PS))
-        }
-        queue.asyncAfter(deadline: .now() + 0.12) { [weak self] in
-            self?.sendButtonsOnly(0)
+            self?.pulsePSOnQueue(long: long, emitNow: true)
         }
     }
 
-    private func sendButtonsOnly(_ buttons: UInt32) {
+    private func pulsePSOnQueue(long: Bool, emitNow: Bool) {
+        psPulseToken &+= 1
+        let token = psPulseToken
+        syntheticPSHeld = true
+        if emitNow {
+            emitCurrentStateOnQueue()
+        }
+        let duration: TimeInterval = long ? 1.1 : 0.12
+        queue.asyncAfter(deadline: .now() + duration) { [weak self] in
+            guard let self, self.psPulseToken == token else { return }
+            self.syntheticPSHeld = false
+            self.emitCurrentStateOnQueue()
+        }
+    }
+
+    /// Sends a 5-step synthetic DualSense touchpad swipe (`0...1919 × 0...941`) over ~120 ms
+    /// so swipe-dependent games work even when resting-finger touchpad touches are off.
+    func swipeTouchpad(direction: TouchpadSwipeDirection) {
+        queue.async { [weak self] in
+            guard let self, self.session != nil else { return }
+            self.swipeToken &+= 1
+            let token = self.swipeToken
+            let tid = self.nextTouchID
+            self.nextTouchID = (self.nextTouchID + 1) & 0x7F
+            let points: [(UInt16, UInt16)]
+            switch direction {
+            case .up:
+                points = [(960, 800), (960, 635), (960, 470), (960, 305), (960, 140)]
+            case .down:
+                points = [(960, 140), (960, 305), (960, 470), (960, 635), (960, 800)]
+            case .left:
+                points = [(1600, 470), (1280, 470), (960, 470), (640, 470), (320, 470)]
+            case .right:
+                points = [(320, 470), (640, 470), (960, 470), (1280, 470), (1600, 470)]
+            }
+            for (i, pt) in points.enumerated() {
+                let delay = Double(i) * 0.024
+                let step = { [weak self] in
+                    guard let self, self.swipeToken == token, self.session != nil else { return }
+                    self.syntheticTouch = rp_touch(x: pt.0, y: pt.1, id: tid)
+                    self.emitCurrentStateOnQueue()
+                }
+                if i == 0 {
+                    step()
+                } else {
+                    self.queue.asyncAfter(deadline: .now() + delay, execute: step)
+                }
+            }
+            self.queue.asyncAfter(deadline: .now() + 0.12) { [weak self] in
+                guard let self, self.swipeToken == token else { return }
+                self.syntheticTouch = nil
+                self.emitCurrentStateOnQueue()
+            }
+        }
+    }
+
+    private func emitCurrentStateOnQueue() {
+        if let pad = controller?.extendedGamepad {
+            send(pad)
+        } else {
+            sendSyntheticOnlyOnQueue()
+        }
+    }
+
+    private func sendSyntheticOnlyOnQueue() {
         guard let session else { return }
         var s = rp_controller_state()        // zero = neutral sticks (0) and triggers (0)
-        s.buttons = buttons
+        s.buttons = syntheticPSHeld ? UInt32(RP_BUTTON_PS) : 0
         s.orient_w = 1
         s.accel_y = 1
-        s.touches.0 = rp_touch(x: 0, y: 0, id: -1)
+        s.touches.0 = syntheticTouch ?? rp_touch(x: 0, y: 0, id: -1)
         s.touches.1 = rp_touch(x: 0, y: 0, id: -1)
         session.setController(&s)
     }
@@ -264,22 +539,33 @@ final class RemotePlayInput: @unchecked Sendable {
     // MARK: - Console → controller
 
     func rumble(left: UInt8, right: UInt8) {
-        queue.async { [weak self] in self?.rumble?.set(low: Float(left) / 255, high: Float(right) / 255) }
+        queue.async { [weak self] in
+            guard let self else { return }
+            let scale = max(0, min(1, self._rumbleStrength))
+            guard scale > 0 else { return }
+            self.rumble?.set(low: (Float(left) / 255) * scale, high: (Float(right) / 255) * scale)
+        }
     }
 
     /// DualSense adaptive trigger effect (type byte + 10 parameter bytes, as the console sends
     /// them to a real DualSense) translated to the closest GameController mode.
     func triggerEffects(leftType: UInt8, left: [UInt8], rightType: UInt8, right: [UInt8]) {
         queue.async { [weak self] in
-            guard let self, self._triggerEffectsEnabled,
+            guard let self,
                   let ds = self.controller?.extendedGamepad as? GCDualSenseGamepad else { return }
-            Self.apply(type: leftType, params: left, to: ds.leftTrigger)
-            Self.apply(type: rightType, params: right, to: ds.rightTrigger)
+            let scale = max(0, min(1, self._triggerStrength))
+            guard self._triggerEffectsEnabled, scale > 0 else {
+                ds.leftTrigger.setModeOff()
+                ds.rightTrigger.setModeOff()
+                return
+            }
+            Self.apply(type: leftType, params: left, scale: scale, to: ds.leftTrigger)
+            Self.apply(type: rightType, params: right, scale: scale, to: ds.rightTrigger)
         }
     }
 
-    private static func apply(type: UInt8, params p: [UInt8], to trigger: GCDualSenseAdaptiveTrigger) {
-        guard p.count >= 10 else { trigger.setModeOff(); return }
+    private static func apply(type: UInt8, params p: [UInt8], scale: Float, to trigger: GCDualSenseAdaptiveTrigger) {
+        guard p.count >= 10, scale > 0 else { trigger.setModeOff(); return }
         func zones(_ lo: UInt8, _ hi: UInt8) -> [Int] {
             let mask = Int(lo) | (Int(hi) << 8)
             return (0..<10).filter { mask & (1 << $0) != 0 }
@@ -290,18 +576,20 @@ final class RemotePlayInput: @unchecked Sendable {
             guard let first = active.first else { trigger.setModeOff(); return }
             let packed = UInt32(p[2]) | (UInt32(p[3]) << 8) | (UInt32(p[4]) << 16) | (UInt32(p[5]) << 24)
             let strength = active.map { Int((packed >> (3 * UInt32($0))) & 0x7) }.max() ?? 0
-            trigger.setModeFeedbackWithStartPosition(Float(first) / 9, resistiveStrength: Float(strength + 1) / 8)
+            trigger.setModeFeedbackWithStartPosition(Float(first) / 9,
+                                                     resistiveStrength: (Float(strength + 1) / 8) * scale)
         case 0x25:   // weapon: start and end zone bits + strength
             let active = zones(p[0], p[1])
             guard let start = active.first, let end = active.last, end > start else { trigger.setModeOff(); return }
             trigger.setModeWeaponWithStartPosition(Float(start) / 9, endPosition: Float(end) / 9,
-                                                   resistiveStrength: Float(min(7, Int(p[2])) + 1) / 8)
+                                                   resistiveStrength: (Float(min(7, Int(p[2])) + 1) / 8) * scale)
         case 0x26:   // vibration: zone mask + amplitude per zone + frequency (Hz)
             let active = zones(p[0], p[1])
             guard let first = active.first else { trigger.setModeOff(); return }
             let packed = UInt32(p[2]) | (UInt32(p[3]) << 8) | (UInt32(p[4]) << 16) | (UInt32(p[5]) << 24)
             let amp = active.map { Int((packed >> (3 * UInt32($0))) & 0x7) }.max() ?? 0
-            trigger.setModeVibrationWithStartPosition(Float(first) / 9, amplitude: Float(amp + 1) / 8,
+            trigger.setModeVibrationWithStartPosition(Float(first) / 9,
+                                                      amplitude: (Float(amp + 1) / 8) * scale,
                                                       frequency: Float(p[8]) / 255)
         default:     // 0x05 off, and the legacy simple modes
             trigger.setModeOff()

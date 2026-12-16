@@ -11,6 +11,7 @@ struct RemotePlayView: View {
     @State private var newHost = ""
     @State private var newIsPS5 = true
     @State private var path: [UUID] = []
+    @State private var confirmDisconnect = false
     #if os(visionOS)
     @Environment(\.openWindow) private var openWindow
     #endif
@@ -25,6 +26,8 @@ struct RemotePlayView: View {
                 consolesSection
                 addSection
                 streamSection
+                controllerSection
+                subwooferSection
                 aboutSection
             }
             #if !os(tvOS)
@@ -87,7 +90,16 @@ struct RemotePlayView: View {
                     showStream = true
                     #endif
                 } label: { Label("Show stream", systemImage: "rectangle.on.rectangle") }
-                Button(role: .destructive) { rp.disconnect() } label: { Label("Disconnect", systemImage: "xmark.circle") }
+                Button(role: .destructive) {
+                    if rp.state == .streaming { confirmDisconnect = true } else { rp.disconnect() }
+                } label: { Label("Disconnect", systemImage: "xmark.circle") }
+                .confirmationDialog("End Remote Play?", isPresented: $confirmDisconnect, titleVisibility: .visible) {
+                    Button("Disconnect", role: .destructive) { rp.disconnect() }
+                    Button("Put PS5 in Rest Mode & Disconnect") {
+                        Task { await rp.disconnectAndSleep() }
+                    }
+                    Button("Cancel", role: .cancel) {}
+                }
             }
         } header: {
             Label("Now playing", systemImage: "play.circle")
@@ -99,7 +111,10 @@ struct RemotePlayView: View {
         case .idle: return "Not connected"
         case .waking: return "Waking the console…"
         case .connecting: return "Connecting…"
-        case .streaming: return "Streaming" + (rp.controllerName.map { " · \($0)" } ?? " · no controller")
+        case .streaming:
+            let ctrl = rp.controllerName.map { " · \($0)" } ?? " · no controller"
+            let bat = rp.controllerBatteryPercent.map { " · \($0)%" } ?? ""
+            return "Streaming" + ctrl + bat
         case .failed(let e): return e
         }
     }
@@ -111,12 +126,41 @@ struct RemotePlayView: View {
                     .foregroundStyle(.secondary)
             }
             ForEach(rp.consoles) { c in
-                NavigationLink(value: c.id) {
-                    RemotePlayConsoleRow(console: c, state: rp.hostStates[c.id], checking: rp.probing.contains(c.id))
+                if c.isPaired {
+                    HStack(spacing: 12) {
+                        Button {
+                            play(c)
+                        } label: {
+                            RemotePlayConsoleRow(console: c, state: rp.hostStates[c.id], checking: rp.probing.contains(c.id))
+                                .contentShape(Rectangle())
+                        }
+                        #if os(tvOS)
+                        .buttonStyle(.plain)
+                        #else
+                        .buttonStyle(.borderless)
+                        #endif
+                        .foregroundStyle(.primary)
+                        .disabled(rp.state.isActive)
+                        Button {
+                            path.append(c.id)
+                        } label: {
+                            Image(systemName: "gearshape")
+                        }
+                        .buttonStyle(.bordered)
+                        .accessibilityLabel("Settings for \(c.displayName)")
+                    }
+                } else {
+                    NavigationLink(value: c.id) {
+                        RemotePlayConsoleRow(console: c, state: rp.hostStates[c.id], checking: rp.probing.contains(c.id))
+                    }
                 }
             }
         } header: {
             Label("Consoles", systemImage: "playstation.logo")
+        } footer: {
+            if rp.consoles.contains(where: \.isPaired) {
+                Text("Tap a paired console to connect immediately, or tap the gear button to edit or pair again.")
+            }
         }
     }
 
@@ -165,13 +209,50 @@ struct RemotePlayView: View {
                 Toggle("4K upscaling (MetalFX)", isOn: $rp.settings.upscale4K)
             }
             #endif
-            Toggle("Adaptive triggers (DualSense)", isOn: $rp.settings.dualSenseEffects)
-            Toggle("Motion controls", isOn: $rp.settings.motion)
-            Toggle("Touchpad touches (swipes)", isOn: $rp.settings.touchpadTouches)
         } header: {
             Label("Stream", systemImage: "slider.horizontal.3")
         } footer: {
             Text("Changes apply from the next connection. H.265 looks better at the same bitrate; HDR needs HDR turned on in the console's Screen and Video settings. The PS5 sends at most 1080p over Remote Play.")
+        }
+    }
+
+    private var controllerSection: some View {
+        Section {
+            Toggle("Controller combos (Create+Options = PS, L3+R3 = Recentre)", isOn: $rp.combosEnabled)
+            Picker("Rumble strength", selection: $rp.rumbleStrength) {
+                Text("Off").tag(0.0)
+                Text("50%").tag(0.5)
+                Text("100%").tag(1.0)
+            }
+            Toggle("Adaptive triggers (DualSense)", isOn: $rp.settings.dualSenseEffects)
+            Picker("Adaptive trigger strength", selection: $rp.triggerStrength) {
+                Text("Off").tag(0.0)
+                Text("50%").tag(0.5)
+                Text("100%").tag(1.0)
+            }
+            .disabled(!rp.settings.dualSenseEffects)
+            Toggle("Motion controls", isOn: $rp.settings.motion)
+            Toggle("Touchpad touches (swipes)", isOn: $rp.settings.touchpadTouches)
+        } header: {
+            Label("Controller", systemImage: "gamecontroller")
+        } footer: {
+            Text("Create + Options sends the PS button (hold ≥0.6 s for Power/Control Center); L3 + R3 recentres the cinema screen. Rumble, trigger strength, combos and touchpad touches apply right away.")
+        }
+    }
+
+    private var subwooferSection: some View {
+        Section {
+            Toggle("Separate subwoofer level for gaming", isOn: $rp.separateSubLevel)
+            if rp.separateSubLevel {
+                Picker("Gaming sub level", selection: $rp.gamingSubLevelDb) {
+                    ForEach(BassLink.levelSteps, id: \.self) { Text(BassLink.levelLabel($0)).tag($0) }
+                }
+                Toggle("Mute sub while gaming", isOn: $rp.gamingSubMuted)
+            }
+        } header: {
+            Label("Subwoofer", systemImage: "hifispeaker")
+        } footer: {
+            Text("Applied automatically while Remote Play is active; your film subwoofer level is restored when you disconnect.")
         }
     }
 
