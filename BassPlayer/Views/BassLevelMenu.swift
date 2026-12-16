@@ -11,12 +11,23 @@ struct BassLevelMenu: View {
                     Text(BassLink.levelLabel(db)).tag(db)
                 }
             }
+            if bassLink.levelDb >= 8 {
+                Button {} label: {
+                    Label("High boost — raise sub amp gain instead", systemImage: "exclamationmark.triangle")
+                }
+                .disabled(true)
+            }
             Toggle("Mute sub", isOn: $bassLink.muted)
         } label: {
             HStack(spacing: 4) {
                 Image(systemName: bassLink.muted ? "speaker.slash.fill" : "hifispeaker.fill")
                 if !bassLink.muted, bassLink.levelDb != 0 {
                     Text(String(format: "%+.0f", bassLink.levelDb)).font(.caption.monospacedDigit())
+                }
+                if !bassLink.muted, bassLink.levelDb >= 8 {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
                 }
             }
         }

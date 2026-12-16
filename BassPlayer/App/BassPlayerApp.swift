@@ -59,6 +59,7 @@ struct BassPlayerApp: App {
         // Movie playback category; the audio pods / AirPods carry the full mix,
         // the sub gets the low-frequency stream over BLE from BassLink.
         AudioSessionObserver.shared.start()
+        _ = BassRouteProfiles.shared
     }
 
     var body: some Scene {
