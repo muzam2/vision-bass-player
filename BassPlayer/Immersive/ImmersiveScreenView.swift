@@ -167,7 +167,17 @@ struct ImmersiveScreenView: View {
         }
         .onChange(of: model.recentreRequest) { _, _ in recentre() }
         .onChange(of: playback.state) { _, s in
-            if s == .bufferFinished { scheduleHide() } else { showControls = true }
+            switch s {
+            case .bufferFinished:
+                if showControls { scheduleHide() }
+            case .paused, .error, .playedToTheEnd:
+                showControls = true
+                hideTask?.cancel()
+            default:
+                // Transient .buffering/.preparing (e.g. Skip Intro seek or SponsorBlock skip)
+                // must not pop up the cinema control panel.
+                break
+            }
         }
         .gesture(tapGesture)
         .simultaneousGesture(dragGesture)

@@ -63,7 +63,16 @@ struct FFmpegPlayerChrome: View {
             if showControls { scheduleHide() }
         }
         .onChange(of: playback.state, initial: true) { _, state in
-            if state == .bufferFinished { scheduleHide() } else { showControls = true }
+            switch state {
+            case .bufferFinished:
+                if showControls { scheduleHide() }
+            case .paused, .error, .playedToTheEnd:
+                showControls = true
+                hideTask?.cancel()
+            default:
+                // Transient .buffering/.preparing (e.g. Skip Intro seek) must not pop up controls.
+                break
+            }
         }
         .onDisappear {
             hideTask?.cancel()
