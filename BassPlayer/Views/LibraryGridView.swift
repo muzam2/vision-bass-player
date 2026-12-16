@@ -241,6 +241,27 @@ struct ShelfRow: View {
                                     .frame(width: Metrics.posterMin)
                             }
                         }
+                        .contextMenu {
+                            if !item.isShow {
+                                Button { library.play(item) } label: {
+                                    Label("Play now", systemImage: "play.fill")
+                                }
+                            }
+                            if shelf.kind == .continueWatching {
+                                Button(role: .destructive) {
+                                    Task { await library.removeFromContinueWatching(item) }
+                                } label: {
+                                    Label("Remove from Continue Watching", systemImage: "xmark.circle")
+                                }
+                            }
+                            if !item.isShow && (item.source == .plex || item.source == .jellyfin) {
+                                Button {
+                                    Task { _ = await library.markWatched(item, watched: true) }
+                                } label: {
+                                    Label("Mark as Watched", systemImage: "checkmark.circle")
+                                }
+                            }
+                        }
                     }
                 }
                 .padding(.vertical, 4)
@@ -276,6 +297,29 @@ struct ShelfGridView: View {
                                 LandscapeCard(item: item, progress: library.displayProgress(for: item))
                             } else {
                                 PosterCard(item: item, progress: library.displayProgress(for: item))
+                            }
+                        }
+                        .contextMenu {
+                            if !item.isShow {
+                                Button { library.play(item) } label: {
+                                    Label("Play now", systemImage: "play.fill")
+                                }
+                            }
+                            if link.kind == .continueWatching {
+                                Button(role: .destructive) {
+                                    items.removeAll { $0.id == item.id }
+                                    Task { await library.removeFromContinueWatching(item) }
+                                } label: {
+                                    Label("Remove from Continue Watching", systemImage: "xmark.circle")
+                                }
+                            }
+                            if !item.isShow && (item.source == .plex || item.source == .jellyfin) {
+                                Button {
+                                    if link.kind == .continueWatching { items.removeAll { $0.id == item.id } }
+                                    Task { _ = await library.markWatched(item, watched: true) }
+                                } label: {
+                                    Label("Mark as Watched", systemImage: "checkmark.circle")
+                                }
                             }
                         }
                     }

@@ -402,14 +402,48 @@ final class LibraryStore: ObservableObject {
         let ok: Bool
         switch item.source {
         case .plex:
+            if watched { plex.removeItemFromContinueWatchingShelf(id: item.id) }
             ok = await plex.setWatched(ratingKey: String(item.id.dropFirst("plex:".count)), watched: watched)
         case .jellyfin:
+            if watched { jellyfin.removeItemFromContinueWatchingShelf(id: item.id) }
             ok = await jellyfin.setWatched(itemId: String(item.id.dropFirst("jellyfin:".count)), watched: watched)
         default:
             return false
         }
         if ok { await refreshShelves(item.source) }
         return ok
+    }
+
+    /// True if `item` currently appears in local Continue Watching or its server's Continue Watching shelf.
+    func isInContinueWatching(_ item: MediaItem) -> Bool {
+        if (progress(for: item) ?? 0) > 0.02 { return true }
+        if item.serverResumeSeconds ?? 0 > 0 { return true }
+        return shelves(for: item.source)
+            .first(where: { $0.kind == .continueWatching })?
+            .items.contains(where: { $0.id == item.id }) ?? false
+    }
+
+    /// Removes an item from both local Continue Watching and (for Plex/Jellyfin) the server's
+    /// Continue Watching / On Deck row without marking it watched.
+    func removeFromContinueWatching(_ item: MediaItem) async {
+        clearPosition(for: item)
+        guard !DemoData.isEnabled else {
+            if item.source == .plex { plex.removeItemFromContinueWatchingShelf(id: item.id) }
+            if item.source == .jellyfin { jellyfin.removeItemFromContinueWatchingShelf(id: item.id) }
+            return
+        }
+        switch item.source {
+        case .plex:
+            let key = String(item.id.dropFirst("plex:".count))
+            _ = await plex.removeFromContinueWatching(ratingKey: key, showKey: item.parentShowKey)
+            await refreshShelves(.plex)
+        case .jellyfin:
+            let itemId = String(item.id.dropFirst("jellyfin:".count))
+            _ = await jellyfin.removeFromContinueWatching(itemId: itemId)
+            await refreshShelves(.jellyfin)
+        default:
+            break
+        }
     }
 
     func details(for item: MediaItem) async -> MediaDetails? {

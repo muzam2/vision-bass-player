@@ -543,6 +543,51 @@ final class PlexClient: ObservableObject, MediaServerClient {
         return false
     }
 
+    /// Removes a movie or TV episode from Plex's Continue Watching hub (matching Plex Web's
+    /// "Remove from Continue Watching" action) and clears any partial resume offset.
+    @discardableResult
+    func removeFromContinueWatching(ratingKey: String, showKey: String? = nil) async -> Bool {
+        removeItemFromContinueWatchingShelf(id: "plex:\(ratingKey)")
+        guard isSignedIn, !demoMode, let base = URL(string: serverURL) else { return false }
+
+        func callRemove(key: String) async -> Bool {
+            guard var comps = URLComponents(url: base, resolvingAgainstBaseURL: false) else { return false }
+            comps.path = "/actions/removeFromContinueWatching"
+            comps.queryItems = [.init(name: "ratingKey", value: key)]
+            guard let url = comps.url else { return false }
+            do {
+                let (_, resp) = try await URLSession.shared.data(for: request(url, method: "PUT"))
+                if let http = resp as? HTTPURLResponse {
+                    if (200..<300).contains(http.statusCode) {
+                        DiagLog.log("Plex removeFromContinueWatching ok for \(key)", "plex")
+                        return true
+                    }
+                    DiagLog.log("Plex removeFromContinueWatching HTTP \(http.statusCode) for \(key)", "plex")
+                }
+            } catch {
+                DiagLog.log("Plex removeFromContinueWatching failed: \(error.localizedDescription)", "plex")
+            }
+            return false
+        }
+
+        // Clear any partial viewOffset first so older PMS versions without the action endpoint
+        // also drop partially watched items from On Deck / Continue Watching.
+        await reportPlayback(ratingKey: ratingKey, positionSeconds: 0, durationSeconds: 0, state: .stopped)
+        var ok = await callRemove(key: ratingKey)
+        if !ok, let showKey, !showKey.isEmpty, showKey != ratingKey {
+            ok = await callRemove(key: showKey)
+        }
+        return ok
+    }
+
+    func removeItemFromContinueWatchingShelf(id: String) {
+        shelves = shelves.compactMap { shelf in
+            guard shelf.kind == .continueWatching else { return shelf }
+            let remaining = shelf.items.filter { $0.id != id }
+            return remaining.isEmpty ? nil : Shelf(kind: shelf.kind, items: remaining)
+        }
+    }
+
     // MARK: - Rich details & intro/credits markers
 
     func details(for item: MediaItem) async -> MediaDetails? {

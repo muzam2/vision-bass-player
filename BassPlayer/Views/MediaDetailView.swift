@@ -10,6 +10,7 @@ struct MediaDetailView: View {
     @State private var loadingDetails = false
     @State private var isWatched = false
     @State private var togglingWatched = false
+    @State private var removingContinue = false
     @State private var seasonEpisodes: [MediaItem] = []
 
     private var activeItem: MediaItem { details?.item ?? item }
@@ -263,6 +264,16 @@ struct MediaDetailView: View {
                 .buttonStyle(.bordered)
                 .disabled(togglingWatched)
             }
+
+            if resumeSeconds != nil || library.isInContinueWatching(activeItem) {
+                Button(role: .destructive) {
+                    Task { await removeFromContinueWatching() }
+                } label: {
+                    Label("Remove from Continue Watching", systemImage: "xmark.circle")
+                }
+                .buttonStyle(.bordered)
+                .disabled(removingContinue)
+            }
         }
     }
 
@@ -403,6 +414,13 @@ struct MediaDetailView: View {
                 details?.item.serverResumeSeconds = nil
             }
         }
+    }
+
+    private func removeFromContinueWatching() async {
+        removingContinue = true
+        defer { removingContinue = false }
+        await library.removeFromContinueWatching(activeItem)
+        details?.item.serverResumeSeconds = nil
     }
 
     private static func formatTime(_ seconds: Double) -> String {

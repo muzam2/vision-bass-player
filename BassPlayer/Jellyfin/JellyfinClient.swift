@@ -411,6 +411,24 @@ final class JellyfinClient: ObservableObject, MediaServerClient {
         return false
     }
 
+    /// Clears playback progress on Jellyfin so the item leaves Continue Watching (`IsResumable`).
+    @discardableResult
+    func removeFromContinueWatching(itemId: String) async -> Bool {
+        removeItemFromContinueWatchingShelf(id: "jellyfin:\(itemId)")
+        guard isSignedIn, !demoMode else { return false }
+        await reportPlayback(itemId: itemId, positionSeconds: 0, durationSeconds: 0, state: .stopped)
+        DiagLog.log("Jellyfin cleared resume position for \(itemId)", "jellyfin")
+        return true
+    }
+
+    func removeItemFromContinueWatchingShelf(id: String) {
+        shelves = shelves.compactMap { shelf in
+            guard shelf.kind == .continueWatching else { return shelf }
+            let remaining = shelf.items.filter { $0.id != id }
+            return remaining.isEmpty ? nil : Shelf(kind: shelf.kind, items: remaining)
+        }
+    }
+
     // MARK: - Rich details & intro/credits markers
 
     func details(for item: MediaItem) async -> MediaDetails? {

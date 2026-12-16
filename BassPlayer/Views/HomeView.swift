@@ -55,6 +55,20 @@ struct HomeView: View {
                             PosterCard(item: item, progress: library.progress(for: item))
                                 .frame(width: Metrics.posterMin)
                         }
+                        .contextMenu {
+                            Button(role: .destructive) {
+                                Task { await library.removeFromContinueWatching(item) }
+                            } label: {
+                                Label("Remove from Continue Watching", systemImage: "xmark.circle")
+                            }
+                            if item.source == .plex || item.source == .jellyfin {
+                                Button {
+                                    Task { _ = await library.markWatched(item, watched: true) }
+                                } label: {
+                                    Label("Mark as Watched", systemImage: "checkmark.circle")
+                                }
+                            }
+                        }
                     }
                 }
                 .padding(.vertical, 4)
