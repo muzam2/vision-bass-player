@@ -76,8 +76,12 @@ enum HLSVariantPicker {
         pruneCache(in: dir)
         let safeId = videoId.filter { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }
         let file = dir.appendingPathComponent("\(safeId).m3u8")
+        // Route playlists and segments through the loopback proxy so googlevideo.com never sees
+        // an idle socket while KSPlayer's read thread is paused, and any mid-segment reset is
+        // retried transparently before bytes reach FFmpeg.
+        let playlistText = YouTubeHLSProxy.shared.proxyMasterPlaylist(picked.playlist, userAgent: userAgent) ?? picked.playlist
         do {
-            try picked.playlist.write(to: file, atomically: true, encoding: .utf8)
+            try playlistText.write(to: file, atomically: true, encoding: .utf8)
         } catch {
             return nil
         }

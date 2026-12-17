@@ -386,7 +386,7 @@ final class LoopbackHTTPServer: @unchecked Sendable {
         fileprivate func markClosed() { lock.lock(); open = false; lock.unlock() }
 
         private func headData(status: Int, headers: [String: String]) -> Data {
-            let reason = [200: "OK", 206: "Partial Content", 403: "Forbidden", 404: "Not Found", 416: "Range Not Satisfiable", 500: "Internal Server Error"][status] ?? "OK"
+            let reason = [200: "OK", 206: "Partial Content", 403: "Forbidden", 404: "Not Found", 416: "Range Not Satisfiable", 500: "Internal Server Error", 502: "Bad Gateway", 504: "Gateway Timeout"][status] ?? "OK"
             var s = "HTTP/1.1 \(status) \(reason)\r\n"
             for (k, v) in headers { s += "\(k): \(v)\r\n" }
             s += "\r\n"
@@ -399,7 +399,8 @@ final class LoopbackHTTPServer: @unchecked Sendable {
             })
         }
 
-        /// Complete response (head + optional body) then close.
+        /// Complete response (head + optional body) then close. Sends headers and body as
+        /// separate buffers so large in-memory segments aren't copied into a combined Data.
         func send(status: Int, headers: [String: String], body: Data?) {
             lock.lock()
             let alreadyFinished = finished
@@ -407,11 +408,17 @@ final class LoopbackHTTPServer: @unchecked Sendable {
             finished = true
             lock.unlock()
             guard !alreadyFinished else { return }
-            var data = headData(status: status, headers: headers)
-            if let body { data.append(body) }
-            connection.send(content: data, isComplete: true, completion: .contentProcessed { [connection] _ in
-                connection.cancel()
-            })
+            let head = headData(status: status, headers: headers)
+            if let body, !body.isEmpty {
+                connection.send(content: head, isComplete: false, completion: .contentProcessed { _ in })
+                connection.send(content: body, isComplete: true, completion: .contentProcessed { [connection] _ in
+                    connection.cancel()
+                })
+            } else {
+                connection.send(content: head, isComplete: true, completion: .contentProcessed { [connection] _ in
+                    connection.cancel()
+                })
+            }
         }
 
         /// Send one body chunk and wait until the socket has taken it. False once the client is gone.
@@ -444,11 +451,19 @@ final class LoopbackHTTPServer: @unchecked Sendable {
     }
 
     var handler: ((Request, Responder) -> Void)?
-    private let queue = DispatchQueue(label: "bassplayer.smb.http", qos: .userInitiated, attributes: .concurrent)
+    private let name: String
+    private let logCategory: String
+    private let queue: DispatchQueue
     private let condition = NSCondition()
     private var listener: NWListener?
     private var port: UInt16?
     private var starting = false
+
+    init(name: String = "smb bridge", logCategory: String = "nas", queueLabel: String = "bassplayer.smb.http") {
+        self.name = name
+        self.logCategory = logCategory
+        self.queue = DispatchQueue(label: queueLabel, qos: .userInitiated, attributes: .concurrent)
+    }
 
     /// Start listening if needed; returns the port (nil if the listener could not start).
     func ensureStarted() -> UInt16? {
@@ -475,9 +490,9 @@ final class LoopbackHTTPServer: @unchecked Sendable {
                             self.condition.broadcast()
                         }
                         self.condition.unlock()
-                        DiagLog.log("smb bridge listening on 127.0.0.1:\(l.port?.rawValue ?? 0)", "nas")
+                        DiagLog.log("\(self.name) listening on 127.0.0.1:\(l.port?.rawValue ?? 0)", self.logCategory)
                     case .failed(let e):
-                        DiagLog.log("smb bridge listener failed: \(e)", "nas")
+                        DiagLog.log("\(self.name) listener failed: \(e)", self.logCategory)
                         self.condition.lock()
                         if self.listener === l {
                             self.listener = nil
@@ -505,7 +520,7 @@ final class LoopbackHTTPServer: @unchecked Sendable {
                 condition.lock()
             } catch {
                 condition.unlock()
-                DiagLog.log("smb bridge could not start: \(error)", "nas")
+                DiagLog.log("\(name) could not start: \(error)", logCategory)
                 return nil
             }
         }
@@ -519,8 +534,10 @@ final class LoopbackHTTPServer: @unchecked Sendable {
     }
 
     private func accept(_ connection: NWConnection) {
+        let name = self.name
+        let logCategory = self.logCategory
         connection.stateUpdateHandler = { state in
-            if case .failed(let e) = state { DiagLog.log("smb http connection failed: \(e)", "nas") }
+            if case .failed(let e) = state { DiagLog.log("\(name) http connection failed: \(e)", logCategory) }
         }
         connection.start(queue: queue)
         readRequest(connection, buffer: Data())
@@ -546,10 +563,12 @@ final class LoopbackHTTPServer: @unchecked Sendable {
         let lines = head.components(separatedBy: "\r\n")
         let reqParts = lines.first?.split(separator: " ").map(String.init) ?? []
         let responder = Responder(connection: connection)
+        let name = self.name
+        let logCategory = self.logCategory
         connection.stateUpdateHandler = { [weak responder] state in
             switch state {
             case .failed(let e):
-                DiagLog.log("smb http connection failed: \(e)", "nas")
+                DiagLog.log("\(name) http connection failed: \(e)", logCategory)
                 responder?.markClosed()
             case .cancelled:
                 responder?.markClosed()

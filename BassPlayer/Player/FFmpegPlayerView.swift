@@ -274,24 +274,22 @@ final class FFmpegSession: ObservableObject {
             options.appendHeader(headers)                          // Stremio addons' proxyHeaders
         }
         if item.source == .youtube {
-            // YouTube plays from a local single-variant master (HLSVariantPicker) whose
-            // playlists and segments are https: a file-opened HLS is limited to local protocols
-            // unless whitelisted.
+            // YouTube plays from a local single-variant master (HLSVariantPicker) whose media
+            // playlists and segments are routed through YouTubeHLSProxy on 127.0.0.1 (or https
+            // directly if the loopback listener could not start): a file-opened HLS is limited to
+            // local protocols unless whitelisted.
             options.formatContextOptions["protocol_whitelist"] = "file,http,https,tcp,tls,crypto,data"
-            // googlevideo closes the connection after every segment; FFmpeg's keep-alive reuse
-            // then fails and is retried ("keepalive request failed"), one wasted round trip per
-            // segment and per seek.
+            // LoopbackHTTPServer (and googlevideo) closes after every segment; disable keep-alive
+            // reuse and next-segment pre-opening so FFmpeg doesn't hold extra idle sockets.
             options.formatContextOptions["http_persistent"] = 0
-            // A connection reset in the middle of a segment (2026-11-10 and 2026-11-20). FFmpeg's
-            // HLS demuxer treats any read error as the end of the segment and moves on, so the
-            // fMP4 parser is fed a cut-off fragment followed by the next segment: a burst of VP9
-            // header errors, then no video frames at all while the audio (its own connection)
-            // plays on. The `reconnect*` format options set here before never reached the
-            // segment connections (HLS passes them a fixed list of options), so they did nothing.
-            // Two layers now: FFmpeg resumes the cut-off download itself where the server allows
-            // it, and `watchForVideoStall` reopens the stream if the picture stops anyway.
+            options.formatContextOptions["http_multiple"] = 0
+            // Keep YouTube's read buffer tighter (20 s instead of the global 60 s): plenty of
+            // headroom for 4K VP9 software decode while keeping memory modest and avoiding long
+            // 30 s read-thread sleeps.
+            options.maxBufferDuration = 20
+            // Fallback if YouTubeHLSProxy wasn't used (direct https): attach reconnect options to
+            // nested opens and retry failed segment opens.
             options.reconnectNestedHTTP = true
-            // A segment that fails to *open* is retried instead of skipped (5 s of film).
             options.formatContextOptions["seg_max_retry"] = 2
             options.seekSnap = nil
             if let master = item.directURL, master.isFileURL {
