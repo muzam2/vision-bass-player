@@ -279,6 +279,8 @@ final class FFmpegSession: ObservableObject {
             // directly if the loopback listener could not start): a file-opened HLS is limited to
             // local protocols unless whitelisted.
             options.formatContextOptions["protocol_whitelist"] = "file,http,https,tcp,tls,crypto,data"
+            options.formatContextOptions["allowed_extensions"] = "ALL"
+            options.formatContextOptions["allowed_segment_extensions"] = "ALL"
             // LoopbackHTTPServer (and googlevideo) closes after every segment; disable keep-alive
             // reuse and next-segment pre-opening so FFmpeg doesn't hold extra idle sockets.
             options.formatContextOptions["http_persistent"] = 0

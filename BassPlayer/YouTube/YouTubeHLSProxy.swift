@@ -168,8 +168,8 @@ final class YouTubeHLSProxy: @unchecked Sendable {
         "http://127.0.0.1:\(port)/yt/\(token)/\(sessionID)/p/\(playlistID).m3u8"
     }
 
-    private func segmentProxyURL(port: UInt16, sessionID: Int, segmentID: Int) -> String {
-        "http://127.0.0.1:\(port)/yt/\(token)/\(sessionID)/s/\(segmentID)"
+    private func segmentProxyURL(port: UInt16, sessionID: Int, segmentID: Int, ext: String) -> String {
+        "http://127.0.0.1:\(port)/yt/\(token)/\(sessionID)/s/\(segmentID).\(ext)"
     }
 
     /// Replace every `URI="..."` attribute in an HLS tag line using `rewrite`.
@@ -264,7 +264,12 @@ final class YouTubeHLSProxy: @unchecked Sendable {
     }
 
     private func rewriteMediaPlaylist(_ text: String, baseURL: URL, port: UInt16, session: Session) -> String {
-        let lines = text.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+        let normalized = text.replacingOccurrences(of: "\r\n", with: "\n")
+        // FFmpeg's hls.c rejects extensionless segment URLs against `allowed_segment_extensions`.
+        // Match the playlist container (fMP4 playlists carry #EXT-X-MAP; MPEG-TS playlists do not).
+        let isFMP4 = normalized.contains("#EXT-X-MAP:")
+        let segmentExt = isFMP4 ? "m4s" : "ts"
+        let lines = normalized.components(separatedBy: "\n")
         var out: [String] = []
         out.reserveCapacity(lines.count)
         for line in lines {
@@ -276,9 +281,10 @@ final class YouTubeHLSProxy: @unchecked Sendable {
             if trimmed.hasPrefix("#") {
                 if trimmed.contains("URI=\"") {
                     let isInit = trimmed.hasPrefix("#EXT-X-MAP:")
+                    let tagExt = isInit ? "mp4" : segmentExt
                     let rewritten = rewriteURIAttributes(in: line, baseURL: baseURL) { resolved in
                         let segID = self.lock.withLock { session.registerSegment(resolved, isInit: isInit) }
-                        return self.segmentProxyURL(port: port, sessionID: session.id, segmentID: segID)
+                        return self.segmentProxyURL(port: port, sessionID: session.id, segmentID: segID, ext: tagExt)
                     }
                     out.append(rewritten)
                 } else {
@@ -289,7 +295,7 @@ final class YouTubeHLSProxy: @unchecked Sendable {
             if let resolved = URL(string: trimmed, relativeTo: baseURL)?.absoluteURL,
                resolved.scheme?.hasPrefix("http") == true {
                 let segID = lock.withLock { session.registerSegment(resolved, isInit: false) }
-                out.append(segmentProxyURL(port: port, sessionID: session.id, segmentID: segID))
+                out.append(segmentProxyURL(port: port, sessionID: session.id, segmentID: segID, ext: segmentExt))
             } else {
                 out.append(line)
             }

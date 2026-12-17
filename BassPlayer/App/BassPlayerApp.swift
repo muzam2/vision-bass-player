@@ -74,6 +74,8 @@ struct BassPlayerApp: App {
         }
         .defaultSize(width: 1280, height: 820)
         .handlesExternalEvents(matching: Set(ExternalPlayLink.schemes))
+        // Start with one clean library window rather than restoring stale/duplicate scenes.
+        .restorationBehavior(.disabled)
 
         // The player lives in its own window so the library stays usable beside it.
         WindowGroup(id: PlayerWindow.id, for: MediaItem.self) { $item in

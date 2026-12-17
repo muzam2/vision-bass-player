@@ -96,13 +96,34 @@ enum MainWindow {
 final class MainWindowTracker {
     static let shared = MainWindowTracker()
     private var scenes: [ObjectIdentifier: WeakScene] = [:]
+    private var destroying: Set<ObjectIdentifier> = []
     private var lastOpen = Date.distantPast
     private struct WeakScene { weak var scene: UIWindowScene? }
 
-    func attach(_ scene: UIWindowScene) { scenes[ObjectIdentifier(scene)] = WeakScene(scene: scene) }
-    func detach(_ scene: UIWindowScene?) { if let scene { scenes[ObjectIdentifier(scene)] = nil } }
+    func attach(_ scene: UIWindowScene) {
+        scenes = scenes.filter { $0.value.scene != nil && $0.value.scene?.activationState != .unattached }
+        let id = ObjectIdentifier(scene)
+        if scenes[id] != nil || destroying.contains(id) { return }
+        if !scenes.isEmpty {
+            // A second library window was restored or opened concurrently: close the extra one.
+            destroying.insert(id)
+            DiagLog.log("closing duplicate library window", "app")
+            UIApplication.shared.requestSceneSessionDestruction(scene.session, options: nil)
+            return
+        }
+        scenes[id] = WeakScene(scene: scene)
+    }
 
-    var isOpen: Bool { scenes.values.contains { $0.scene != nil } }
+    func detach(_ scene: UIWindowScene?) {
+        guard let scene else { return }
+        let id = ObjectIdentifier(scene)
+        scenes[id] = nil
+        destroying.remove(id)
+    }
+
+    var isOpen: Bool {
+        scenes.values.contains { $0.scene != nil && $0.scene?.activationState != .unattached }
+    }
 
     func open(_ openWindow: OpenWindowAction) {
         if isOpen { return }
