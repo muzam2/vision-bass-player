@@ -313,7 +313,8 @@ final class NuvioClient: ObservableObject {
             }
             for await (i, row) in group { if let row { result[i] = row } }
         }
-        guard generation == rowsGeneration else { return }
+        // A cancelled load (tab left) got no answers either, which says nothing about the addons.
+        guard generation == rowsGeneration, !Task.isCancelled else { return }
         rows = result.keys.sorted().compactMap { result[$0] }
         rowsLoadedAt = rows.isEmpty ? nil : Date()
         errorMessage = rows.isEmpty && !addons.isEmpty ? "No catalogue answered. Check the addons." : nil

@@ -166,6 +166,7 @@ struct NuvioDetailView: View {
                 meta = m
                 season = m.seasons.first ?? 1
             } catch {
+                if error.isCancellation { return }
                 self.error = error.localizedDescription
             }
         }
@@ -392,7 +393,8 @@ struct NuvioStreamsList: View {
         }
         .task(id: video?.id ?? meta.id) {
             groups = nil
-            groups = await nuvio.streams(type: meta.type, videoId: video?.id ?? meta.id)
+            let found = await nuvio.streams(type: meta.type, videoId: video?.id ?? meta.id)
+            if !Task.isCancelled { groups = found }
         }
         .onDisappear {
             resolveTask?.cancel()
