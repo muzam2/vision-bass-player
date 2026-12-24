@@ -17,6 +17,7 @@ final class PlayerController: ObservableObject {
     private let tapProcessor: BassTapProcessor
     private let bassLink: BassLink
     private var statusObservation: NSKeyValueObservation?
+    private var loadTask: Task<Void, Never>?
 
     init(bassLink: BassLink) {
         self.bassLink = bassLink
@@ -28,12 +29,14 @@ final class PlayerController: ObservableObject {
     }
 
     func load(url: URL) {
+        loadTask?.cancel()
         status = "Loading…"
         tapInstalled = false
         let asset = AVURLAsset(url: url)
-        Task {
+        loadTask = Task {
             do {
                 let tracks = try await asset.loadTracks(withMediaType: .audio)
+                guard !Task.isCancelled else { return }
                 let item = AVPlayerItem(asset: asset)
                 if let track = tracks.first, let mix = tapProcessor.makeAudioMix(for: track) {
                     item.audioMix = mix
@@ -46,12 +49,15 @@ final class PlayerController: ObservableObject {
                 player.replaceCurrentItem(with: item)
                 player.play()
             } catch {
+                guard !Task.isCancelled else { return }
                 status = "Failed to load: \(error.localizedDescription)"
             }
         }
     }
 
     func stop() {
+        loadTask?.cancel()
+        loadTask = nil
         player.pause()
         player.replaceCurrentItem(with: nil)
         statusObservation = nil

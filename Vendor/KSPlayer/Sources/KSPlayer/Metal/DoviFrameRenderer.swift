@@ -21,8 +21,24 @@ public final class DoviFrameRenderer {
         frame.dovi?.needsMapping == true
     }
 
+    /// Dimensions of the frame's pixel buffer, or nil if unavailable.
+    public static func frameSize(_ frame: VideoVTBFrame) -> (width: Int, height: Int)? {
+        guard let pb = frame.corePixelBuffer else { return nil }
+        return (Int(pb.width), Int(pb.height))
+    }
+
     /// Output pixel format of `render(frame:)` textures: 10-bit, PQ-encoded BT.2020.
     public static let outputPixelFormat: MTLPixelFormat = .bgr10a2Unorm
+
+    /// Renders the frame directly into a caller-supplied `.bgr10a2Unorm` render-target texture
+    /// (single GPU pass, avoiding an intermediate texture and blit). Returns true on completion.
+    public func render(frame: VideoVTBFrame, into texture: MTLTexture) -> Bool {
+        guard let pixelBuffer = frame.corePixelBuffer,
+              texture.pixelFormat == Self.outputPixelFormat else { return false }
+        let dovi = frame.dovi?.needsMapping == true ? frame.dovi : nil
+        guard dovi != nil || pixelBuffer.bitDepth == 10 else { return false }
+        return render.render(pixelBuffer: pixelBuffer, into: texture, dovi: dovi)
+    }
 
     /// Renders the frame into an internal texture (reused while the size is unchanged) and returns it.
     /// Returns nil when the frame has no renderable pixel buffer.
@@ -37,7 +53,6 @@ public final class DoviFrameRenderer {
             texture = MetalRender.device.makeTexture(descriptor: desc)
         }
         guard let texture else { return nil }
-        render.render(pixelBuffer: pixelBuffer, into: texture, dovi: frame.dovi?.needsMapping == true ? frame.dovi : nil)
-        return texture
+        return render.render(pixelBuffer: pixelBuffer, into: texture, dovi: frame.dovi?.needsMapping == true ? frame.dovi : nil) ? texture : nil
     }
 }

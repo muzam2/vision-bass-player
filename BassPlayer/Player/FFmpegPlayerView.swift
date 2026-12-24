@@ -165,16 +165,24 @@ final class FFmpegSession: ObservableObject {
     private var pollTimer: Timer?
     private let bassLink: BassLink
     private var sponsorSkipper = SponsorSkipper()
+    private var mediaMarkers: [MediaMarker] = []
+    private var dismissedIntroStart: Double? = nil
+    private var dismissedCredits = false
     @Published private(set) var sponsorSkips = 0
     @Published private(set) var finished = false
+    /// Non-nil only while playback sits inside a Plex/Jellyfin intro marker (changes at most
+    /// twice per episode, so it never triggers steady SwiftUI redraws during playback).
+    @Published private(set) var activeIntroEnd: Double? = nil
+    /// True during a credits marker or the final 45 s of a TV episode (when not dismissed).
+    @Published private(set) var inCreditsOrEnding = false
     private var item: MediaItem?
     private weak var library: LibraryStore?
     private var lastProgressSave: Date = .distantPast
     private var lastServerReport: Date = .distantPast
     private var reportedStart = false
+    private var reportedStopped = false
     private var lastKnownPosition: Double = 0
     private var lastKnownDuration: Double = 0
-    private var sleepFired = false
 
     private lazy var doviRenderer = DoviFrameRenderer()
 
@@ -189,6 +197,10 @@ final class FFmpegSession: ObservableObject {
     private var stallRecoveries: [Date] = []
     private var stallGiveUpLogged = Date.distantPast
     private weak var sinkView: MetalPlayView?
+    /// Set by `stop()`: a poll already queued must not hook this session into the next film's player.
+    private var stopped = false
+    /// Called just before the stream is opened again from scratch (its tracks are new objects then).
+    var onReopen: (() -> Void)?
 
     /// Mirror every rendered frame to the immersive screen while it is open. Dolby Vision
     /// profile 5 frames are colour-mapped first (the system renderer can't interpret IPT).
@@ -198,12 +210,18 @@ final class FFmpegSession: ObservableObject {
         guard sinkView !== view else { return }
         sinkView = view
         view.frameSink = { [weak self] frame, pixelBuffer, time in
-            guard let push = ImmersiveScreenBridge.shared.pushFrame else { return }
-            var dovi: MTLTexture?
             if DoviFrameRenderer.needsMapping(frame), let self {
-                dovi = self.doviRenderer.render(frame: frame)
+                if let pushDovi = ImmersiveScreenBridge.shared.pushDoviFrame {
+                    pushDovi(frame, self.doviRenderer, time)
+                    return
+                }
+                guard let push = ImmersiveScreenBridge.shared.pushFrame else { return }
+                let dovi = self.doviRenderer.render(frame: frame)
+                push(pixelBuffer, time, dovi)
+                return
             }
-            push(pixelBuffer, time, dovi)
+            guard let push = ImmersiveScreenBridge.shared.pushFrame else { return }
+            push(pixelBuffer, time, nil)
         }
         DiagLog.log("frame sink installed", "player")
     }
@@ -214,7 +232,7 @@ final class FFmpegSession: ObservableObject {
     private func applyFramePacing() {
         guard let view = (coordinator?.playerLayer?.player as? KSMEPlayer)?.videoOutput as? MetalPlayView else { return }
         // The cinema screen is fed through the frame sink, which timestamped mode bypasses.
-        let cinemaOpen = ImmersiveScreenBridge.shared.pushFrame != nil
+        let cinemaOpen = ImmersiveScreenBridge.shared.pushFrame != nil || ImmersiveScreenBridge.shared.pushDoviFrame != nil
         let wanted = FramePacing.wantsTimestamped
         let request: MetalPlayView.PresentationMode = wanted && !cinemaOpen ? .timestamped : .displayLink
         if view.requestedPresentationMode != request { view.requestedPresentationMode = request }
@@ -237,12 +255,8 @@ final class FFmpegSession: ObservableObject {
         pacingProbe = "mode=\(view.activePresentationMode.rawValue) handed=\(view.framesHandedOver) render=\(lastRenderLine)"
     }
 
-    /// Human-readable Dolby Vision status for the UI.
-    var doviStatus: String? {
-        guard let me = coordinator?.playerLayer?.player as? KSMEPlayer, let view = me.videoOutput as? MetalPlayView,
-              let frame = view.currentFrame, let d = frame.dovi else { return nil }
-        return d.needsMapping ? "DV P\(d.profile) mapped" : "DV P\(d.profile) base layer"
-    }
+    /// Human-readable Dolby Vision status for the UI. Updated in `poll()` on change.
+    @Published private(set) var doviStatus: String?
 
     /// True once KSPlayer's MVC decoder has produced a stereo pair: frames are then full
     /// side-by-side whatever the item's declared format says.
@@ -260,25 +274,28 @@ final class FFmpegSession: ObservableObject {
     /// (and starts opening the URL) in makeUIView, which can precede onAppear.
     func configure(for item: MediaItem) {
         if let ua = item.userAgent { options.userAgent = ua }    // YouTube URLs are tied to the requesting client
+        if let headers = item.httpHeaders?.filter({ $0.key.caseInsensitiveCompare("User-Agent") != .orderedSame }), !headers.isEmpty {
+            options.appendHeader(headers)                          // Stremio addons' proxyHeaders
+        }
         if item.source == .youtube {
-            // YouTube plays from a local single-variant master (HLSVariantPicker) whose
-            // playlists and segments are https: a file-opened HLS is limited to local protocols
-            // unless whitelisted.
+            // YouTube plays from a local single-variant master (HLSVariantPicker) whose media
+            // playlists and segments are routed through YouTubeHLSProxy on 127.0.0.1 (or https
+            // directly if the loopback listener could not start): a file-opened HLS is limited to
+            // local protocols unless whitelisted.
             options.formatContextOptions["protocol_whitelist"] = "file,http,https,tcp,tls,crypto,data"
-            // googlevideo closes the connection after every segment; FFmpeg's keep-alive reuse
-            // then fails and is retried ("keepalive request failed"), one wasted round trip per
-            // segment and per seek.
+            options.formatContextOptions["allowed_extensions"] = "ALL"
+            options.formatContextOptions["allowed_segment_extensions"] = "ALL"
+            // LoopbackHTTPServer (and googlevideo) closes after every segment; disable keep-alive
+            // reuse and next-segment pre-opening so FFmpeg doesn't hold extra idle sockets.
             options.formatContextOptions["http_persistent"] = 0
-            // A connection reset in the middle of a segment (2026-11-10 and 2026-11-20). FFmpeg's
-            // HLS demuxer treats any read error as the end of the segment and moves on, so the
-            // fMP4 parser is fed a cut-off fragment followed by the next segment: a burst of VP9
-            // header errors, then no video frames at all while the audio (its own connection)
-            // plays on. The `reconnect*` format options set here before never reached the
-            // segment connections (HLS passes them a fixed list of options), so they did nothing.
-            // Two layers now: FFmpeg resumes the cut-off download itself where the server allows
-            // it, and `watchForVideoStall` reopens the stream if the picture stops anyway.
+            options.formatContextOptions["http_multiple"] = 0
+            // Keep YouTube's read buffer tighter (20 s instead of the global 60 s): plenty of
+            // headroom for 4K VP9 software decode while keeping memory modest and avoiding long
+            // 30 s read-thread sleeps.
+            options.maxBufferDuration = 20
+            // Fallback if YouTubeHLSProxy wasn't used (direct https): attach reconnect options to
+            // nested opens and retry failed segment opens.
             options.reconnectNestedHTTP = true
-            // A segment that fails to *open* is retried instead of skipped (5 s of film).
             options.formatContextOptions["seg_max_retry"] = 2
             options.seekSnap = nil
             if let master = item.directURL, master.isFileURL {
@@ -341,7 +358,7 @@ final class FFmpegSession: ObservableObject {
         sponsorSkipper = SponsorSkipper()
         finished = false
         reportedStart = false
-        sleepFired = false
+        doviStatus = nil
         stallFrameCount = -1
         stallRecoveries = []
         mainProbe.start()
@@ -405,14 +422,61 @@ final class FFmpegSession: ObservableObject {
         sponsorSkipper.segments = segments
     }
 
+    func setMarkers(_ markers: [MediaMarker]) {
+        mediaMarkers = markers
+    }
+
+    func skipIntro() {
+        guard let end = activeIntroEnd, let layer = coordinator?.playerLayer else { return }
+        DiagLog.log(String(format: "skip intro → %.1f s", end), "player")
+        activeIntroEnd = nil
+        layer.seek(time: end, autoPlay: true) { _ in }
+    }
+
+    func dismissIntro() {
+        if let m = mediaMarkers.first(where: { $0.kind == .intro && $0.end == activeIntroEnd }) {
+            dismissedIntroStart = m.start
+        }
+        activeIntroEnd = nil
+    }
+
+    func dismissCredits() {
+        dismissedCredits = true
+        inCreditsOrEnding = false
+    }
+
+    /// Called when the player reaches `.playedToTheEnd` (from `PlaybackController` or `poll`),
+    /// guaranteeing 100% completion is reported & scrobbled before autoplay stops the session.
+    func markFinished() {
+        guard !finished else { return }
+        finished = true
+        if lastKnownDuration > 0 { lastKnownPosition = lastKnownDuration }
+        guard let item, let library, lastKnownDuration > 0 else { return }
+        library.savePosition(lastKnownDuration, duration: lastKnownDuration, for: item)
+        if !reportedStopped {
+            reportedStopped = true
+            let dur = lastKnownDuration
+            Task { await library.report(item, position: dur, duration: dur, state: .stopped) }
+        }
+    }
+
+    /// Run one poll immediately (e.g. right after `makeView` so `frameSink` is bound without a 0.5 s gap).
+    func pollNow() {
+        poll()
+    }
+
     func stop() {
+        stopped = true
         pollTimer?.invalidate()
         pollTimer = nil
         mainProbe.stop()
+        sinkView?.frameSink = nil
+        sinkView = nil
         ImmersiveScreenBridge.shared.consumerChanged = nil
         tap.detach()
         tapInstalled = false
-        if let item, let library, lastKnownPosition > 0 {
+        if !reportedStopped, let item, let library, lastKnownPosition > 0 {
+            reportedStopped = true
             library.savePosition(lastKnownPosition, duration: lastKnownDuration, for: item)
             let pos = lastKnownPosition, dur = lastKnownDuration
             Task { await library.report(item, position: pos, duration: dur, state: .stopped) }
@@ -441,11 +505,24 @@ final class FFmpegSession: ObservableObject {
             Task { await library.report(item, position: pos, duration: lastKnownDuration, state: .progress) }
         }
         if layer.state == .playedToTheEnd, !finished {
-            finished = true
-            library.savePosition(lastKnownDuration, duration: lastKnownDuration, for: item)
+            markFinished()
         }
-        if let end = library.sleepTimerEnd, now >= end, !sleepFired {
-            sleepFired = true
+        // Intro / credits prompts: only assign when state flips so 60 fps playback never judders.
+        let introEnd = mediaMarkers.first {
+            $0.kind == .intro && pos >= $0.start && pos < $0.end - 1.0 && dismissedIntroStart != $0.start
+        }?.end
+        if activeIntroEnd != introEnd { activeIntroEnd = introEnd }
+
+        let creditsNow: Bool
+        if item.isEpisode, !dismissedCredits {
+            let inCreditsMarker = mediaMarkers.contains { $0.kind == .credits && pos >= $0.start && pos < $0.end }
+            let nearEnd = lastKnownDuration > 180 && pos >= lastKnownDuration - 45
+            creditsNow = inCreditsMarker || nearEnd
+        } else {
+            creditsNow = false
+        }
+        if inCreditsOrEnding != creditsNow { inCreditsOrEnding = creditsNow }
+        if let end = library.sleepTimerEnd, now >= end {
             layer.pause()
             library.sleepTimerEnd = nil
         }
@@ -490,6 +567,7 @@ final class FFmpegSession: ObservableObject {
         stallSince = now
         stallPosition = position
         options.startPlayTime = restart
+        onReopen?()
         layer.reopen()
     }
 
@@ -557,7 +635,7 @@ final class FFmpegSession: ObservableObject {
     }
 
     private func poll() {
-        guard let layer = coordinator?.playerLayer else { return }
+        guard !stopped, let layer = coordinator?.playerLayer else { return }
         let player = layer.player
         let pollStart = CACurrentMediaTime()
         defer {
@@ -581,7 +659,13 @@ final class FFmpegSession: ObservableObject {
             options.seekSnap = snap
         }
         guard let me = player as? KSMEPlayer else { return }
-        if let view = me.videoOutput as? MetalPlayView { installFrameSink(on: view) }
+        if let view = me.videoOutput as? MetalPlayView {
+            installFrameSink(on: view)
+            let dv: String? = view.currentFrame?.dovi.map {
+                $0.needsMapping ? "DV P\($0.profile) mapped" : "DV P\($0.profile) base layer"
+            }
+            if doviStatus != dv { doviStatus = dv }
+        }
         applyFramePacing()
         watchForVideoStall(layer: layer, player: me)
         logRenderStats(layer: layer, player: me)
@@ -622,19 +706,22 @@ struct FFmpegPlayerView: View {
     let item: MediaItem
     let url: URL
     var onFinished: (() -> Void)? = nil
+    var onNextEpisode: (() -> Void)? = nil
 
     @EnvironmentObject private var bassLink: BassLink
     @EnvironmentObject private var library: LibraryStore
-    @AppStorage("bass.leadMs") private var leadMs: Int = 0
+    @EnvironmentObject private var playback: PlaybackController
+    /// The session this view started or adopted; a view that goes away ends only that one.
+    @State private var ownSession: FFmpegSession?
     #if os(visionOS)
     @EnvironmentObject private var immersive: ImmersiveScreenModel
+    @Environment(\.openImmersiveSpace) private var openImmersiveSpace
     #endif
-
-    private var playback: PlaybackController { library.playback }
 
     private var immersiveStereoActive: Bool {
         #if os(visionOS)
-        return immersive.isOpen && (library.effectiveStereo(for: item).isPacked || playback.session?.mvcStereo == true)
+        let eff = library.effectiveStereo(for: item)
+        return immersive.isOpen && (eff.isPacked || eff == .mvcPacked || playback.session?.mvcStereo == true)
         #else
         return false
         #endif
@@ -653,15 +740,30 @@ struct FFmpegPlayerView: View {
         #endif
         .onAppear {
             if bassLink.state == .off { bassLink.start() }
-            let session = playback.begin(item: item, url: url, library: library, leadMs: leadMs)
+            // Coming back from the cinema: the film is already running.
+            let returning = playback.session != nil && playback.item?.id == item.id
+            let session = playback.begin(item: item, url: url, library: library, leadMs: BassRouteProfiles.shared.currentLeadMs)
+            ownSession = session
             session.setStereo(library.effectiveStereo(for: item), immersiveStereo: immersiveStereoActive)
             ImmersiveScreenBridge.shared.projection = library.effectiveProjection(for: item)
             if item.source == .youtube {
                 Task { session.setSponsorSegments(await library.youtube.sponsorSegments(for: item)) }
             }
             ImmersiveScreenBridge.shared.avPlayer = nil
+            #if os(visionOS)
+            // Not when the window merely returns: leaving the cinema would open it again at once.
+            let openCinema = library.pendingOpenCinema || (library.autoOpenCinema && !returning)
+            library.pendingOpenCinema = false
+            if openCinema && !immersive.isOpen {
+                Task {
+                    let result = await openImmersiveSpace(id: ImmersiveScreenSpace.id)
+                    DiagLog.log("auto-open cinema → \(result)", "immersive")
+                }
+            }
+            #endif
         }
         .onDisappear {
+            guard playback.item?.id == item.id, ownSession == nil || playback.session === ownSession else { return }
             if playback.detachedForImmersive {
                 DiagLog.log("player window dismissed for the cinema screen; playback continues", "player")
                 return
@@ -674,7 +776,6 @@ struct FFmpegPlayerView: View {
             if immersive.isOpen { immersive.closeRequest += 1 }
             #endif
         }
-        .onChange(of: leadMs) { _, new in playback.session?.setLead(ms: new) }
         .onChange(of: library.effectiveStereo(for: item)) { _, new in playback.session?.setStereo(new, immersiveStereo: immersiveStereoActive) }
         .onChange(of: immersiveStereoActive) { _, _ in playback.session?.setStereo(library.effectiveStereo(for: item), immersiveStereo: immersiveStereoActive) }
         .onChange(of: library.effectiveProjection(for: item)) { _, new in ImmersiveScreenBridge.shared.projection = new }
@@ -684,31 +785,10 @@ struct FFmpegPlayerView: View {
     @ViewBuilder
     private func playerView(session: FFmpegSession) -> some View {
         #if os(visionOS)
-        FFmpegPlayerChrome(item: item, url: url, playback: playback, session: session)
+        FFmpegPlayerChrome(item: item, url: url, playback: playback, session: session, onNextEpisode: onNextEpisode)
         #else
-        KSVideoPlayerView(coordinator: playback.coordinator, url: url, options: session.options, title: item.title,
-                          subtitleDataSouce: item.subtitleURLs.isEmpty ? nil : URLSubtitleDataSouce(urls: item.subtitleURLs))
-            .overlay(alignment: .topTrailing) { statusChip(session).padding(12) }
+        TVPlayerChrome(item: item, url: url, playback: playback, session: session, onNextEpisode: onNextEpisode)
         #endif
-    }
-
-    private func statusChip(_ session: FFmpegSession) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: session.tapInstalled ? "waveform" : "waveform.slash")
-            BassTapLabel(installed: session.tapInstalled, audioFormat: session.audioFormat, meter: session.bassMeter)
-            Text("·")
-            Text(session.backendName)
-            if let dv = session.doviStatus { Text("·"); Text(dv) }
-            if session.sponsorSkips > 0 { Text("·"); Text("Skipped \(session.sponsorSkips)") }
-        }
-        .font(.caption)
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .background(.regularMaterial, in: Capsule())
-        .foregroundStyle(session.tapInstalled ? .green : .secondary)
-        .allowsHitTesting(false)
-        .accessibilityElement(children: .combine)
-        .accessibilityIdentifier("statusChip")
     }
 }
 
@@ -721,6 +801,14 @@ final class ImmersiveScreenBridge {
     var pushFrame: ((PixelBufferProtocol, CMTime, MTLTexture?) -> Void)? {
         didSet {
             if (pushFrame == nil) != (oldValue == nil) { consumerChanged?() }
+        }
+    }
+
+    /// Single-pass Dolby Vision profile 5 entry point set by the cinema screen while it is open:
+    /// renders directly into a pooled `ARGB2101010LEPacked` `CVPixelBuffer`'s Metal texture.
+    var pushDoviFrame: ((VideoVTBFrame, DoviFrameRenderer, CMTime) -> Void)? {
+        didSet {
+            if (pushDoviFrame == nil) != (oldValue == nil) { consumerChanged?() }
         }
     }
 

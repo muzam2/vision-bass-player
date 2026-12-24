@@ -3,11 +3,49 @@ import RealityKit
 import simd
 
 enum ScreenMesh {
+    /// Flat screen facing +Z, optionally cropped along V (e.g. to trim letterbox bars for 2.39:1).
+    static func flat(
+        width: Float,
+        height: Float,
+        flipV: Bool = false,
+        uvCropY: (min: Float, max: Float) = (0, 1),
+        uvCropX: (min: Float, max: Float) = (0, 1)
+    ) -> MeshResource {
+        make(width: width, height: height, curvature: 0, flipV: flipV, segments: 2, uvCropY: uvCropY, uvCropX: uvCropX)
+    }
+
+    /// Cylindrically curved screen facing +Z, optionally cropped along U/V.
+    static func curved(
+        width: Float,
+        height: Float,
+        curvature: Float,
+        flipV: Bool = false,
+        segments: Int = 48,
+        uvCropY: (min: Float, max: Float) = (0, 1),
+        uvCropX: (min: Float, max: Float) = (0, 1)
+    ) -> MeshResource {
+        make(width: width, height: height, curvature: curvature, flipV: flipV, segments: segments, uvCropY: uvCropY, uvCropX: uvCropX)
+    }
+
     /// A flat or cylindrically curved screen facing +Z (towards the viewer), centred at the origin.
     /// `curvature` 0 = flat; 1 = strongly curved (radius ≈ width). Aspect is width:height.
-    static func make(width: Float, height: Float, curvature: Float, flipV: Bool = false, segments: Int = 48) -> MeshResource {
+    /// `uvCropY` / `uvCropX` restrict the sampled texture range (default 0…1 = uncropped).
+    static func make(
+        width: Float,
+        height: Float,
+        curvature: Float,
+        flipV: Bool = false,
+        segments: Int = 48,
+        uvCropY: (min: Float, max: Float) = (0, 1),
+        uvCropX: (min: Float, max: Float) = (0, 1)
+    ) -> MeshResource {
         let c = max(0, min(1, curvature))
-        if c < 0.01 && !flipV {
+        let vMin = max(0, min(1, uvCropY.min))
+        let vMax = max(vMin, min(1, uvCropY.max))
+        let uMin = max(0, min(1, uvCropX.min))
+        let uMax = max(uMin, min(1, uvCropX.max))
+        let cropped = vMin > 0.0001 || vMax < 0.9999 || uMin > 0.0001 || uMax < 0.9999
+        if c < 0.01 && !flipV && !cropped {
             return .generatePlane(width: width, height: height)
         }
         let flat = c < 0.01
@@ -24,12 +62,14 @@ enum ScreenMesh {
             let a = (t - 0.5) * arc                    // −arc/2 … +arc/2
             let x = radius * sin(a)
             let z = radius * (1 - cos(a))              // edges bow towards the viewer (+Z)
+            let u = uMin + t * (uMax - uMin)
             for j in 0...1 {
                 let y = (Float(j) - 0.5) * height
                 positions.append([x, y, z])
                 normals.append([-sin(a), 0, cos(a)])   // towards the viewer
-                let v = flipV ? 1 - Float(j) : Float(j)
-                uvs.append([t, v])
+                let rawV = j == 0 ? vMin : vMax
+                let v = flipV ? 1 - rawV : rawV
+                uvs.append([u, v])
             }
         }
         for i in 0..<segments {

@@ -131,16 +131,12 @@ public class AudioEnginePlayer: AudioOutput {
         leadDelayNode.wetDryMix = seconds > 0 ? 100 : 0
     }
     private var sampleSize = UInt32(MemoryLayout<Float>.size)
-    private var currentRenderReadOffset = UInt32(0)
-    private var outputLatency = TimeInterval(0)
+    private let renderLock = UnfairLock()
+    private var _currentRenderReadOffset = UInt32(0)
+    private var _outputLatency = TimeInterval(0)
+    private var _flushGeneration: UInt64 = 0
     public weak var renderSource: OutputRenderSourceDelegate?
-    private var currentRender: AudioFrame? {
-        didSet {
-            if currentRender == nil {
-                currentRenderReadOffset = 0
-            }
-        }
-    }
+    private var _currentRender: AudioFrame?
 
     public var playbackRate: Float {
         get {
@@ -179,7 +175,8 @@ public class AudioEnginePlayer: AudioOutput {
             addRenderNotify(audioUnit: audioUnit)
         }
         #if !os(macOS)
-        outputLatency = AVAudioSession.sharedInstance().outputLatency
+        let latency = AVAudioSession.sharedInstance().outputLatency
+        renderLock.withLock { _outputLatency = latency }
         #endif
     }
 
@@ -269,11 +266,21 @@ public class AudioEnginePlayer: AudioOutput {
     }
 
     public func flush() {
-        currentRender = nil
         #if !os(macOS)
         // 这个要在主线程执行，如果在音频的线程，那就会有中断杂音
-        outputLatency = AVAudioSession.sharedInstance().outputLatency
+        let latency = AVAudioSession.sharedInstance().outputLatency
         #endif
+        let stale: AudioFrame? = renderLock.withLock {
+            _flushGeneration &+= 1
+            let old = _currentRender
+            _currentRender = nil
+            _currentRenderReadOffset = 0
+            #if !os(macOS)
+            _outputLatency = latency
+            #endif
+            return old
+        }
+        _ = stale
     }
 
     private func addRenderNotify(audioUnit: AudioUnit) {
@@ -312,17 +319,38 @@ public class AudioEnginePlayer: AudioOutput {
         var ioDataWriteOffset = 0
         var numberOfSamples = numberOfFrames
         while numberOfSamples > 0 {
-            if currentRender == nil {
-                currentRender = renderSource?.getAudioOutputRender()
+            var (frame, readOffset, gen) = renderLock.withLock { (_currentRender, _currentRenderReadOffset, _flushGeneration) }
+            if frame == nil {
+                guard let next = renderSource?.getAudioOutputRender() else {
+                    break
+                }
+                let accepted = renderLock.withLock { () -> Bool in
+                    guard _flushGeneration == gen else { return false }
+                    _currentRender = next
+                    _currentRenderReadOffset = 0
+                    return true
+                }
+                if !accepted {
+                    break
+                }
+                frame = next
+                readOffset = 0
             }
-            guard let currentRender else {
+            guard let currentRender = frame else {
                 break
             }
-            let residueLinesize = currentRender.numberOfSamples - currentRenderReadOffset
-            guard residueLinesize > 0 else {
-                self.currentRender = nil
+            guard currentRender.numberOfSamples > readOffset else {
+                let stale: AudioFrame? = renderLock.withLock {
+                    guard _flushGeneration == gen else { return nil }
+                    let old = _currentRender
+                    _currentRender = nil
+                    _currentRenderReadOffset = 0
+                    return old
+                }
+                _ = stale
                 continue
             }
+            let residueLinesize = currentRender.numberOfSamples - readOffset
             if sourceNodeAudioFormat != currentRender.audioFormat {
                 runOnMainThread { [weak self] in
                     guard let self else {
@@ -334,7 +362,7 @@ public class AudioEnginePlayer: AudioOutput {
             }
             let framesToCopy = min(numberOfSamples, residueLinesize)
             let bytesToCopy = Int(framesToCopy * sampleSize)
-            let offset = Int(currentRenderReadOffset * sampleSize)
+            let offset = Int(readOffset * sampleSize)
             for i in 0 ..< min(ioData.count, currentRender.data.count) {
                 if let source = currentRender.data[i], let destination = ioData[i].mData {
                     (destination + ioDataWriteOffset).copyMemory(from: source + offset, byteCount: bytesToCopy)
@@ -342,7 +370,12 @@ public class AudioEnginePlayer: AudioOutput {
             }
             numberOfSamples -= framesToCopy
             ioDataWriteOffset += bytesToCopy
-            currentRenderReadOffset += framesToCopy
+            let newOffset = readOffset + framesToCopy
+            renderLock.withLock {
+                if _flushGeneration == gen, _currentRender === currentRender {
+                    _currentRenderReadOffset = newOffset
+                }
+            }
         }
         let sizeCopied = (numberOfFrames - numberOfSamples) * sampleSize
         for i in 0 ..< ioData.count {
@@ -354,14 +387,17 @@ public class AudioEnginePlayer: AudioOutput {
     }
 
     private func audioPlayerDidRenderSample(sampleTimestamp _: AudioTimeStamp) {
-        if let currentRender {
-            let currentPreparePosition = currentRender.timestamp + currentRender.duration * Int64(currentRenderReadOffset) / Int64(currentRender.numberOfSamples)
+        let (currentRender, readOffset, latency) = renderLock.withLock {
+            (_currentRender, _currentRenderReadOffset, _outputLatency)
+        }
+        if let currentRender, currentRender.numberOfSamples > 0 {
+            let currentPreparePosition = currentRender.timestamp + currentRender.duration * Int64(readOffset) / Int64(currentRender.numberOfSamples)
             if currentPreparePosition > 0 {
                 var time = currentRender.timebase.cmtime(for: currentPreparePosition)
-                if outputLatency != 0 {
+                if latency != 0 {
                     /// AVSampleBufferAudioRenderer不需要处理outputLatency。其他音频输出的都要处理。
                     /// 没有蓝牙的话，outputLatency为0.015，有蓝牙耳机的话为0.176
-                    time = time - CMTime(seconds: outputLatency, preferredTimescale: time.timescale)
+                    time = time - CMTime(seconds: latency, preferredTimescale: time.timescale)
                 }
                 renderSource?.setAudio(time: time, position: currentRender.position)
             }

@@ -160,6 +160,11 @@ If nothing: see Troubleshooting at the bottom.
 
 ---
 
+**Sub level while watching:** the speaker button on the player's control bar (also in the
+cinema and on the Remote Play strip) sets the sub from −12 to +12 dB, or mutes it, and
+takes effect at once. It is saved, and also under Settings → Subwoofer receiver. Above
+0 dB very loud passages can clip; turn the sub amp up instead if you need much more.
+
 ## 8. Tuning the timing (the bit that matters)
 
 Bass that arrives late feels wrong even when you can't hear why. Two knobs in Settings →
@@ -176,6 +181,11 @@ where the app can play them (a NAS share is easiest).
 4. Play **bass-sync-steady** to check: click and thump should be one hit.
 
 On the author's Vision Pro the two met between 120 and 160 ms, so Bass lead is 140 ms.
+
+**Without a NAS:** Settings → **Calibrate subwoofer sync & tone…** plays the same click and thump
+from the app. Raise or lower **Bass lead** until they are one hit. If you tuned Bass lead this way
+with a build from before 24 December 2026, do it again: that test came out about 100 ms too low.
+(A lead found with the videos is still right.)
 
 **By ear, with a film:**
 
@@ -298,6 +308,95 @@ available**.
 If YouTube suddenly stops playing ("no playable streams"), YouTube changed something on their
 side; the fix is updating the client identities in `InnerTubeClient.swift` from yt-dlp.
 
+## 10e. PlayStation (Remote Play)
+
+Play your PS5 (or PS4) on the headset, on your home network. No PlayStation Network sign-in
+in the app; game sound goes to the sub like a film's.
+
+**Before the first time**
+1. On the PS5: Settings → System → Remote Play → **Enable Remote Play** on. For waking it
+   from rest mode: Settings → System → Power Saving → Features Available in Rest Mode →
+   **Stay Connected to the Internet** and **Enable Turning On PS5 from Network** on.
+2. Plug the PS5 into the router with a cable if you can.
+3. Pair the DualSense with the headset: put it in pairing mode (hold **PS + Create** until
+   the light flashes), then headset Settings → Bluetooth.
+4. Find the PS5's address: Settings → Network → **View Connection Status** (IPv4 Address).
+
+**Add and pair (once)**
+1. **PlayStation** tab → type the address → **Add console**.
+2. *Jailbroken PS5:* have the ELF loader running (port 9021) and your account activated
+   with offact. Tap **Download payload and get PIN**. The app fetches idlesauce's
+   `rp-get-pin.elf` from GitHub, sends it to the PS5, reads the PIN and account ID back and
+   pairs. If the download fails, put `rp-get-pin.elf` in Files and use
+   **Use a payload file…**.
+3. *Otherwise:* on the PS5 open Settings → System → Remote Play → **Link Device**, type the
+   8-digit number and your account ID (base64, 0x… hex as OffAct shows it, or the number) and tap **Pair**.
+   The number expires after five minutes.
+
+**Play**
+- To rename a console, open it and change **Name**. Clear the field to get its own name back.
+- Open the console → **Play**. If it is in rest mode, the app wakes it first (up to ~40 s).
+- The stream opens in its own window. **Cinema** moves it to the big screen; leaving the
+  cinema brings the window back. **Rest mode** puts the PS5 to sleep. Closing the window
+  ends the session.
+- Stream settings are on the PlayStation tab: 1080p 60 fps H.265 is the default; drop to
+  720p or set a bitrate if Wi‑Fi stutters. **Stats** in the window shows fps, lost frames
+  and the audio buffer.
+- If the controller does nothing, look at the stream window (or open the cinema) so the
+  app has focus; the system uses the controller for its own menus otherwise.
+- The controller's own **PS** button opens the Vision Pro's menu (visionOS keeps it). Use the
+  **PS** button on the stream's control strip, or on the cinema panel, to reach the console's
+  home screen.
+- **4K upscaling (MetalFX)** in the stream settings sharpens the 1080p stream to 4K with
+  Apple's MetalFX upscaler, SDR and HDR. It takes effect on the next connect; turn it off if
+  the headset runs hot.
+
+Game bass reaches the sub about 100 ms after the picture (games can't be delayed the way
+films are). Turn the sub down for fast games if that bothers you.
+
+## 10f. Picture adjustment
+
+**Settings → Picture adjustment** has brightness, contrast, saturation, gamma and sharpness.
+The same settings apply to films and Remote Play, in the window and on the cinema screen, SDR
+and HDR, and changes show straight away. You can also reach them from **Picture** on the
+Remote Play strip, **Picture adjustment** on the cinema panel, and the cinema's screen
+settings. Gamma above 1 darkens the mid-tones; below 1 lifts them. **Reset picture** puts
+everything back; at the neutral values no processing happens at all.
+
+Not covered: Dolby Vision profile 5 films and software-decoded formats (drawn by the app's
+own Metal shader).
+
+**4K upscaling for films and YouTube** (Settings → Picture, off by default) sharpens anything
+below 4K in the film player with Apple's MetalFX upscaler, keeping the film's shape (a 2.39:1
+film goes to 3840×1608); 4K sources are left alone. It costs GPU time and memory on every
+frame — turn it off if the headset runs warm. Remote Play has its own switch.
+
+## 10g. Nuvio
+
+The **Nuvio** tab works like [Nuvio](https://github.com/tapframe/NuvioMobile) itself: it is
+a front end for Stremio addons.
+
+1. **Addons** (top right) → paste an addon's link and **Install addon**. In Nuvio the links
+   are under Settings → Addons; configurable addons (AIOStreams, Torrentio, debrid addons)
+   show theirs on their configure page, and `stremio://` install links work too. Cinemeta
+   (titles and search) is there from the start; you need at least one **stream** addon.
+2. The tab shows each addon's catalogues as rows; search covers every addon that can search.
+3. Open a film (streams are listed under it) or a series (pick a season and an episode).
+   Streams are grouped by addon; tap one and it plays in Bass Player, with the sub.
+
+Bass Player plays direct links (debrid, Usenet, HTTP). For **torrent** results, set up
+**Debrid** in the Addons sheet: pick Real-Debrid, TorBox or Premiumize and paste your API
+key (kept in the Keychain; **Save and check** tests it). Tapping a torrent stream then asks
+that service for a direct link to the file (the episode's file, for season packs) and plays
+it — nothing is downloaded or shared from the headset. Torrents the service hasn't cached
+say so; pick another stream. Without debrid, torrent streams are greyed out. Resume and Continue Watching follow the title, not the link,
+and fetch a fresh link from the same addon when you come back. Nuvio's own account (synced
+addons and library) lives on Nuvio's private server, so addons are added here by link.
+
+The Nuvio app can also hand a stream over: in its player settings choose the external player
+**Outplayer** (Bass Player answers to it; VidHub works too but sends no title). Anything else
+can use `bassplayer://play?url=<stream>&title=<name>&sub=<subtitle url>`.
+
 ## 11. Troubleshooting
 
 | Problem | Check |
@@ -311,6 +410,9 @@ side; the fix is updating the client identities in `InnerTubeClient.swift` from 
 | NAS shows no files | Enter just the host (`192.168.1.20`): the shares appear as folders. If a share still looks empty, it needs a username/password. |
 | App won't open after a week | The free-ID signature expired. In iloader: Import IPA again (settings are kept). On Apple TV check atvloadly is still running. |
 | Bass stutters | Keep the A1S within ~5 m line-of-sight of the headset; move it away from the Wi‑Fi router; check "Packets dropped" in Diagnostics. |
+| PlayStation: "Not answering" | Same network as the headset? Remote Play enabled? Check the address again on the PS5 (Settings → Network → View Connection Status); it can change after a router restart. Guest Wi‑Fi and client isolation block it. |
+| PlayStation: pairing refused | The PIN expired (five minutes) or the account ID isn't the user signed in on the PS5. With the payload, send it again for a fresh PIN. |
+| PlayStation: picture freezes or blocks | Lower resolution or bitrate on the PlayStation tab; cable the PS5; keep the headset near the router. |
 | `ES8388 init FAILED` on serial | You have the AC101 variant of the A1S. Build the `esp32dev` firmware and use a £6 PCM5102A board instead (wiring in `src/main.cpp`). |
 
 ---

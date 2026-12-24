@@ -69,6 +69,7 @@ class VideoSwresample: FrameChange {
     private var format: AVPixelFormat = AV_PIX_FMT_NONE
     private var height: Int32 = 0
     private var width: Int32 = 0
+    private var fullRange = false
     private var pool: CVPixelBufferPool?
     private var dstHeight: Int32?
     private var dstWidth: Int32?
@@ -93,23 +94,24 @@ class VideoSwresample: FrameChange {
         return frame
     }
 
-    private func setup(format: AVPixelFormat, width: Int32, height: Int32, linesize: Int32) {
-        if self.format == format, self.width == width, self.height == height {
+    private func setup(format: AVPixelFormat, width: Int32, height: Int32, linesize: Int32, fullRange: Bool = false) {
+        if self.format == format, self.width == width, self.height == height, self.fullRange == fullRange {
             return
         }
         self.format = format
         self.height = height
         self.width = width
+        self.fullRange = fullRange
         let dstWidth = dstWidth ?? width
         let dstHeight = dstHeight ?? height
         let pixelFormatType: OSType
-        if self.dstWidth == nil, self.dstHeight == nil, dstFormat == nil, let osType = format.osType() {
+        if self.dstWidth == nil, self.dstHeight == nil, dstFormat == nil, let osType = format.osType(fullRange: fullRange) {
             pixelFormatType = osType
             sws_freeContext(imgConvertCtx)
             imgConvertCtx = nil
         } else {
             let dstFormat = dstFormat ?? format.bestPixelFormat
-            pixelFormatType = dstFormat.osType()!
+            pixelFormatType = dstFormat.osType(fullRange: fullRange)!
 //            imgConvertCtx = sws_getContext(width, height, self.format, width, height, dstFormat, Int32(SWS_FAST_BILINEAR.rawValue), nil, nil, nil)
             // AV_PIX_FMT_VIDEOTOOLBOX格式是无法进行swscale的
             imgConvertCtx = sws_getCachedContext(imgConvertCtx, width, height, self.format, dstWidth, dstHeight, dstFormat, Int32(SWS_FAST_BILINEAR.rawValue), nil, nil, nil)
@@ -121,11 +123,26 @@ class VideoSwresample: FrameChange {
         let format = AVPixelFormat(rawValue: frame.format)
         let width = frame.width
         let height = frame.height
+        let fullRange = frame.color_range == AVCOL_RANGE_JPEG
+        let pbuf: CVPixelBuffer?
         if format.leftShift > 0 {
-            return PixelBuffer(frame: frame)
+            // Bass Player patch: pack 10-bit software planar 4:2:0 (e.g. YouTube VP9 HDR) into a
+            // pooled P010 CVPixelBuffer (shifted left 6 bits, interleaved UV) so AVSampleBufferDisplayLayer,
+            // Timestamped Frame Pacing, Picture Adjustments, and MetalFX 4K upscaling all work uniformly.
+            if format == AV_PIX_FMT_YUV420P10LE, dstWidth == nil, dstHeight == nil, dstFormat == nil,
+               let p010 = transferYUV420P10LEToP010(frame: frame, fullRange: fullRange)
+            {
+                pbuf = p010
+            } else {
+                return PixelBuffer(frame: frame)
+            }
+        } else {
+            pbuf = transfer(format: format, width: width, height: height, data: Array(tuple: frame.data), linesize: Array(tuple: frame.linesize), fullRange: fullRange)
         }
-        let pbuf = transfer(format: format, width: width, height: height, data: Array(tuple: frame.data), linesize: Array(tuple: frame.linesize))
         if let pbuf {
+            if fullRange {
+                CVBufferSetAttachment(pbuf, kCMFormatDescriptionExtension_FullRangeVideo, kCFBooleanTrue, .shouldPropagate)
+            }
             pbuf.aspectRatio = frame.sample_aspect_ratio.size
             pbuf.yCbCrMatrix = frame.colorspace.ycbcrMatrix
             pbuf.colorPrimaries = frame.color_primaries.colorPrimaries
@@ -143,8 +160,70 @@ class VideoSwresample: FrameChange {
         return pbuf
     }
 
-    func transfer(format: AVPixelFormat, width: Int32, height: Int32, data: [UnsafeMutablePointer<UInt8>?], linesize: [Int32]) -> CVPixelBuffer? {
-        setup(format: format, width: width, height: height, linesize: linesize[1] == 0 ? linesize[0] : linesize[1])
+    private func transferYUV420P10LEToP010(frame: AVFrame, fullRange: Bool) -> CVPixelBuffer? {
+        let width = frame.width
+        let height = frame.height
+        guard width > 0, height > 0,
+              let srcYBase = frame.data.0,
+              let srcUBase = frame.data.1,
+              let srcVBase = frame.data.2,
+              frame.linesize.0 > 0, frame.linesize.1 > 0, frame.linesize.2 > 0
+        else {
+            return nil
+        }
+        setup(format: AV_PIX_FMT_YUV420P10LE, width: width, height: height, linesize: frame.linesize.0, fullRange: fullRange)
+        guard let pool else { return nil }
+        return autoreleasepool {
+            var pbuf: CVPixelBuffer?
+            let ret = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &pbuf)
+            guard let pbuf, ret == kCVReturnSuccess else { return nil }
+            CVBufferRemoveAllAttachments(pbuf)
+            CVPixelBufferLockBaseAddress(pbuf, [])
+            defer { CVPixelBufferUnlockBaseAddress(pbuf, []) }
+            guard let dstYBase = pbuf.baseAddressOfPlane(at: 0),
+                  let dstUVBase = pbuf.baseAddressOfPlane(at: 1)
+            else {
+                return nil
+            }
+            let dstW = min(Int(width), pbuf.widthOfPlane(at: 0))
+            let dstH = min(Int(height), pbuf.heightOfPlane(at: 0))
+            let srcStrideY = Int(frame.linesize.0)
+            let dstStrideY = CVPixelBufferGetBytesPerRowOfPlane(pbuf, 0)
+            guard dstW * 2 <= srcStrideY, dstW * 2 <= dstStrideY else { return nil }
+            for row in 0 ..< dstH {
+                let srcRow = UnsafeRawPointer(srcYBase.advanced(by: row * srcStrideY)).assumingMemoryBound(to: UInt16.self)
+                let dstRow = dstYBase.advanced(by: row * dstStrideY).assumingMemoryBound(to: UInt16.self)
+                var x = 0
+                while x < dstW {
+                    dstRow[x] = srcRow[x] &<< 6
+                    x += 1
+                }
+            }
+            let srcCW = (Int(width) + 1) / 2
+            let srcCH = (Int(height) + 1) / 2
+            let dstCW = min(srcCW, pbuf.widthOfPlane(at: 1))
+            let dstCH = min(srcCH, pbuf.heightOfPlane(at: 1))
+            let srcStrideU = Int(frame.linesize.1)
+            let srcStrideV = Int(frame.linesize.2)
+            let dstStrideUV = CVPixelBufferGetBytesPerRowOfPlane(pbuf, 1)
+            guard dstCW * 2 <= srcStrideU, dstCW * 2 <= srcStrideV, dstCW * 4 <= dstStrideUV else { return nil }
+            for row in 0 ..< dstCH {
+                let srcURow = UnsafeRawPointer(srcUBase.advanced(by: row * srcStrideU)).assumingMemoryBound(to: UInt16.self)
+                let srcVRow = UnsafeRawPointer(srcVBase.advanced(by: row * srcStrideV)).assumingMemoryBound(to: UInt16.self)
+                let dstRow = dstUVBase.advanced(by: row * dstStrideUV).assumingMemoryBound(to: UInt16.self)
+                var x = 0
+                while x < dstCW {
+                    dstRow[2 * x] = srcURow[x] &<< 6
+                    dstRow[2 * x + 1] = srcVRow[x] &<< 6
+                    x += 1
+                }
+            }
+            return pbuf
+        }
+    }
+
+    func transfer(format: AVPixelFormat, width: Int32, height: Int32, data: [UnsafeMutablePointer<UInt8>?], linesize: [Int32], fullRange: Bool = false) -> CVPixelBuffer? {
+        setup(format: format, width: width, height: height, linesize: linesize[1] == 0 ? linesize[0] : linesize[1], fullRange: fullRange)
         guard let pool else {
             return nil
         }
@@ -154,6 +233,7 @@ class VideoSwresample: FrameChange {
             guard let pbuf, ret == kCVReturnSuccess else {
                 return nil
             }
+            CVBufferRemoveAllAttachments(pbuf)
             CVPixelBufferLockBaseAddress(pbuf, CVPixelBufferLockFlags(rawValue: 0))
             let bufferPlaneCount = pbuf.planeCount
             if let imgConvertCtx {

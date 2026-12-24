@@ -25,6 +25,7 @@ class MEFilter {
     private var configured = false
     private let options: KSOptions
     deinit {
+        av_buffer_unref(&params.hw_frames_ctx)
         graph?.pointee.opaque = nil
         avfilter_graph_free(&graph)
     }
@@ -55,10 +56,12 @@ class MEFilter {
         resetGraph()
         var inputs = avfilter_inout_alloc()
         var outputs = avfilter_inout_alloc()
-        var ret = avfilter_graph_parse2(graph, filters, &inputs, &outputs)
-        guard ret >= 0, let graph, let inputs, let outputs else {
+        defer {
             avfilter_inout_free(&inputs)
             avfilter_inout_free(&outputs)
+        }
+        var ret = avfilter_graph_parse2(graph, filters, &inputs, &outputs)
+        guard ret >= 0, let graph, let inputs, let outputs else {
             return false
         }
         let bufferSink = avfilter_get_by_name(isAudio ? "abuffersink" : "buffersink")
@@ -100,6 +103,10 @@ class MEFilter {
         //        av_opt_set_int_list(bufferSinkContext, "pix_fmts", [AV_PIX_FMT_GRAY8, AV_PIX_FMT_NONE] AV_PIX_FMT_NONE,AV_OPT_SEARCH_CHILDREN)
         var inputs = avfilter_inout_alloc()
         var outputs = avfilter_inout_alloc()
+        defer {
+            avfilter_inout_free(&inputs)
+            avfilter_inout_free(&outputs)
+        }
         outputs?.pointee.name = strdup("in")
         outputs?.pointee.filter_ctx = bufferSrcContext
         outputs?.pointee.pad_idx = 0
@@ -111,8 +118,6 @@ class MEFilter {
         let filterNb = Int(graph.pointee.nb_filters)
         ret = avfilter_graph_parse_ptr(graph, filters, &inputs, &outputs, nil)
         guard ret >= 0 else {
-            avfilter_inout_free(&inputs)
-            avfilter_inout_free(&outputs)
             return false
         }
         for i in 0 ..< Int(graph.pointee.nb_filters) - filterNb {
@@ -144,12 +149,13 @@ class MEFilter {
         params.height = inputFrame.pointee.height
         params.sample_aspect_ratio = inputFrame.pointee.sample_aspect_ratio
         params.frame_rate = AVRational(num: 1, den: Int32(nominalFrameRate))
-        if let ctx = inputFrame.pointee.hw_frames_ctx {
-            params.hw_frames_ctx = av_buffer_ref(ctx)
-        }
         params.sample_rate = inputFrame.pointee.sample_rate
         params.ch_layout = inputFrame.pointee.ch_layout
         if self.params != params || self.filters != filters {
+            av_buffer_unref(&self.params.hw_frames_ctx)
+            if let ctx = inputFrame.pointee.hw_frames_ctx {
+                params.hw_frames_ctx = av_buffer_ref(ctx)
+            }
             self.params = params
             self.filters = filters
             configured = setup(filters: filters)

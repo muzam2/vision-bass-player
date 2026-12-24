@@ -187,18 +187,39 @@ struct InnerTubeClient {
         return page
     }
 
+    private static func isValidVideoId(_ s: String) -> Bool {
+        s.range(of: "^[A-Za-z0-9_-]{11}$", options: .regularExpression) != nil
+    }
+
+    /// Resolve a pasted URL or bare 11-character id to `(id, fromURL)`.
+    static func videoIdMatch(from text: String) -> (id: String, fromURL: Bool)? {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if isValidVideoId(t) { return (t, false) }
+        guard let url = URL(string: t), let host = url.host?.lowercased() else { return nil }
+        let candidate: String?
+        if host == "youtu.be" || host.hasSuffix(".youtu.be") {
+            candidate = url.pathComponents.dropFirst().first
+        } else if host == "youtube.com" || host.hasSuffix(".youtube.com") {
+            if let v = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "v" })?.value {
+                candidate = v
+            } else {
+                let parts = url.pathComponents
+                if let i = parts.firstIndex(where: { ["shorts", "embed", "live", "v"].contains($0) }), i + 1 < parts.count {
+                    candidate = parts[i + 1]
+                } else {
+                    candidate = nil
+                }
+            }
+        } else {
+            candidate = nil
+        }
+        guard let candidate, isValidVideoId(candidate) else { return nil }
+        return (candidate, true)
+    }
+
     /// Resolve a pasted URL or bare id to a video id.
     static func videoId(from text: String) -> String? {
-        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if t.range(of: "^[A-Za-z0-9_-]{11}$", options: .regularExpression) != nil { return t }
-        guard let url = URL(string: t), let host = url.host?.lowercased() else { return nil }
-        if host.contains("youtu.be") { return url.pathComponents.dropFirst().first }
-        if host.contains("youtube.com") {
-            if let v = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "v" })?.value { return v }
-            let parts = url.pathComponents
-            if let i = parts.firstIndex(where: { ["shorts", "embed", "live", "v"].contains($0) }), i + 1 < parts.count { return parts[i + 1] }
-        }
-        return nil
+        videoIdMatch(from: text)?.id
     }
 
     // MARK: - Player
@@ -270,7 +291,7 @@ struct InnerTubeClient {
         guard hls != nil || bestProgressive != nil else { return nil }
 
         let thumbs = (details?["thumbnail"] as? [String: Any])?["thumbnails"] as? [[String: Any]] ?? []
-        let thumb = (thumbs.last?["url"] as? String).flatMap(URL.init(string:))
+        let thumb = normalizedURL(thumbs.last?["url"] as? String)
         return Streams(
             title: details?["title"] as? String ?? "YouTube",
             author: details?["author"] as? String,
@@ -342,7 +363,7 @@ struct InnerTubeClient {
         }
         let image = (lv["contentImage"] as? [String: Any])?["thumbnailViewModel"] as? [String: Any]
         let sources = (image?["image"] as? [String: Any])?["sources"] as? [[String: Any]]
-        let thumb = (sources?.last?["url"] as? String).flatMap(URL.init(string:))
+        let thumb = normalizedURL(sources?.last?["url"] as? String)
         var duration: String?
         for o in image?["overlays"] as? [[String: Any]] ?? [] {
             if let badges = (o["thumbnailOverlayBadgeViewModel"] as? [String: Any])?["thumbnailBadges"] as? [[String: Any]] {
@@ -386,7 +407,7 @@ struct InnerTubeClient {
                         if let badges = (o["thumbnailOverlayBadgeViewModel"] as? [String: Any])?["thumbnailBadges"] as? [[String: Any]],
                            let t = (badges.first?["thumbnailBadgeViewModel"] as? [String: Any])?["text"] as? String { count = t }
                     }
-                    add(Playlist(id: id, title: title, countText: count, thumbnailURL: (sources?.last?["url"] as? String).flatMap(URL.init(string:))))
+                    add(Playlist(id: id, title: title, countText: count, thumbnailURL: normalizedURL(sources?.last?["url"] as? String)))
                 }
                 for v in dict.values { walk(v) }
             } else if let arr = node as? [Any] {
@@ -416,9 +437,14 @@ struct InnerTubeClient {
         return token
     }
 
+    private static func normalizedURL(_ raw: String?) -> URL? {
+        guard let raw, !raw.isEmpty else { return nil }
+        return URL(string: raw.hasPrefix("//") ? "https:" + raw : raw)
+    }
+
     private static func thumbnail(_ node: Any?) -> URL? {
         guard let d = node as? [String: Any], let list = d["thumbnails"] as? [[String: Any]] else { return nil }
-        return (list.last?["url"] as? String).flatMap { URL(string: $0.hasPrefix("//") ? "https:" + $0 : $0) }
+        return normalizedURL(list.last?["url"] as? String)
     }
 
     /// InnerTube text objects are either {"simpleText": "..."} or {"runs": [{"text": "..."}]}.

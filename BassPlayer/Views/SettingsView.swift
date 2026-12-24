@@ -7,7 +7,8 @@ struct SettingsView: View {
     @EnvironmentObject private var youtube: YouTubeClient
     @EnvironmentObject private var nas: NASClient
     @EnvironmentObject private var bassLink: BassLink
-    @AppStorage("bass.leadMs") private var leadMs: Int = 0
+    @ObservedObject private var routeProfiles = BassRouteProfiles.shared
+    @State private var showCalibration = false
     @State private var jfPassword = ""
     @State private var showAddShare = false
     @State private var showYouTubeSignIn = false
@@ -18,12 +19,14 @@ struct SettingsView: View {
     @State private var diagShow = false
     @State private var diagStatus: String?
     @State private var diagBusy = false
+    @ObservedObject private var picture = PictureAdjustments.shared
 
     var body: some View {
         NavigationStack {
             ScrollViewReader { proxy in
                 Form {
                     playback
+                    pictureSection
                     jellyfinSection
                     plexSection
                     youtubeSection
@@ -45,6 +48,16 @@ struct SettingsView: View {
             }
             .navigationTitle("Settings")
             .sheet(isPresented: $showAddShare) { NASShareEditor() }
+            .sheet(isPresented: $showCalibration) {
+                NavigationStack {
+                    BassCalibrationView()
+                        .toolbar {
+                            ToolbarItem(placement: .confirmationAction) {
+                                Button("Done") { showCalibration = false }
+                            }
+                        }
+                }
+            }
             #if canImport(WebKit)
             .sheet(isPresented: $showYouTubeSignIn) { YouTubeSignInView() }
             #endif
@@ -53,14 +66,70 @@ struct SettingsView: View {
 
     // MARK: Sections
 
+    private var pictureSection: some View {
+        Section {
+            NavigationLink {
+                PictureAdjustmentView()
+            } label: {
+                LabeledContent {
+                    Text(picture.values.isNeutral ? "Off" : "On")
+                } label: {
+                    Label("Picture adjustment", systemImage: "slider.horizontal.3")
+                }
+            }
+            #if canImport(MetalFX)
+            if #available(visionOS 1.0, tvOS 27.2, *) {
+                Toggle("4K upscaling for films and YouTube (MetalFX)", isOn: $picture.upscaleFilms)
+            }
+            #endif
+        } header: {
+            Label("Picture", systemImage: "photo.tv")
+        } footer: {
+            Text("Brightness, contrast, saturation, gamma and sharpness for films and Remote Play. 4K upscaling sharpens anything below 4K in the film player (Remote Play has its own switch); it costs GPU time and memory, so leave it off if the headset runs warm.")
+        }
+    }
+
+    private static let languageChoices: [(code: String, name: String)] = [
+        ("", "Auto"),
+        ("en", "English"),
+        ("ja", "Japanese"),
+        ("es", "Spanish"),
+        ("fr", "French"),
+        ("de", "German"),
+        ("ko", "Korean"),
+        ("zh", "Chinese"),
+        ("it", "Italian"),
+        ("hi", "Hindi"),
+        ("ar", "Arabic"),
+        ("pt", "Portuguese"),
+    ]
+
     private var playback: some View {
         Section {
             Picker("Player", selection: $library.backend) {
                 ForEach(PlayerBackend.allCases) { Text($0.label).tag($0) }
             }
+            #if os(visionOS)
+            Toggle("Open films directly in cinema", isOn: $library.autoOpenCinema)
+            #endif
             Toggle("Show TV episodes by default", isOn: $library.showEpisodes)
             Toggle("Resume where you left off", isOn: $library.resumePlayback)
             Toggle("Autoplay next item", isOn: $library.autoplayNext)
+            Picker("Preferred audio language", selection: $library.preferredAudioLanguage) {
+                ForEach(Self.languageChoices, id: \.code) { lang in
+                    Text(lang.name).tag(lang.code)
+                }
+            }
+            Picker("Preferred subtitle language", selection: $library.preferredSubtitleLanguage) {
+                ForEach(Self.languageChoices, id: \.code) { lang in
+                    Text(lang.name).tag(lang.code)
+                }
+            }
+            Picker("Subtitles default", selection: $library.subtitleMode) {
+                ForEach(SubtitlePreferenceMode.allCases) { mode in
+                    Text(mode.label).tag(mode)
+                }
+            }
             SleepTimerRow()
         } header: {
             Label("Playback", systemImage: "play.circle")
@@ -82,7 +151,12 @@ struct SettingsView: View {
             if jellyfin.isSignedIn {
                 Button("Sign out", role: .destructive) { jellyfin.signOut() }
             } else {
-                Button { Task { await jellyfin.signIn(password: jfPassword) } } label: {
+                Button {
+                    Task {
+                        await jellyfin.signIn(password: jfPassword)
+                        if jellyfin.isSignedIn { jfPassword = "" }
+                    }
+                } label: {
                     if jellyfin.isBusy { ProgressView() } else { Text("Sign in") }
                 }
                 .disabled(jellyfin.isBusy || jellyfin.serverURL.isEmpty || jellyfin.username.isEmpty)
@@ -168,6 +242,9 @@ struct SettingsView: View {
                     Text("\(share.kind.label) · \(share.address)\(share.username.isEmpty ? " · guest" : " · \(share.username)")")
                         .font(.caption).foregroundStyle(.secondary)
                 }
+                .contextMenu {
+                    Button("Remove", role: .destructive) { nas.remove(share) }
+                }
             }
             .onDelete { idx in idx.map { nas.shares[$0] }.forEach { nas.remove($0) } }
             Button { showAddShare = true } label: { Label("Add share", systemImage: "plus") }
@@ -182,23 +259,52 @@ struct SettingsView: View {
         Section {
             StatusRow(connected: bassLink.state == .connected,
                       text: bassLink.state == .connected ? (bassLink.peripheralName ?? "Receiver") : bassLink.state.rawValue.capitalized)
-            HStack {
-                Button("Connect") { bassLink.start() }.disabled(bassLink.state != .off)
-                Button("Disconnect") { bassLink.stop() }.disabled(bassLink.state == .off)
+            if bassLink.state == .off {
+                Button("Connect") { bassLink.start() }
+            } else {
+                Button("Disconnect", role: .destructive) { bassLink.stop() }
             }
             Toggle("Mute sub", isOn: $bassLink.muted)
+            Picker("Sub level", selection: $bassLink.levelDb) {
+                ForEach(BassLink.levelSteps, id: \.self) { Text(BassLink.levelLabel($0)).tag($0) }
+            }
+            if bassLink.levelDb >= 8 {
+                Label("High software boost (+\(Int(bassLink.levelDb)) dB) — turn up the subwoofer's own gain knob to avoid limiting.", systemImage: "exclamationmark.triangle.fill")
+                    .font(.footnote)
+                    .foregroundStyle(.orange)
+            }
             #if os(tvOS)
             AdjustRow(title: "Receiver delay", value: bassLink.extraDelayMs, unit: "ms",
                       minus: { bassLink.extraDelayMs = max(0, bassLink.extraDelayMs - 10) },
                       plus: { bassLink.extraDelayMs = min(400, bassLink.extraDelayMs + 10) })
-            AdjustRow(title: "Bass lead", value: leadMs, unit: "ms",
-                      minus: { leadMs = max(0, leadMs - 10) },
-                      plus: { leadMs = min(300, leadMs + 10) })
+            AdjustRow(title: "Bass lead (\(routeProfiles.currentRouteName))", value: routeProfiles.currentLeadMs, unit: "ms",
+                      minus: { routeProfiles.setLeadMs(routeProfiles.currentLeadMs - 10) },
+                      plus: { routeProfiles.setLeadMs(routeProfiles.currentLeadMs + 10) })
             #else
             Stepper("Receiver delay: \(bassLink.extraDelayMs) ms", value: $bassLink.extraDelayMs, in: 0...400, step: 10)
-            Stepper("Bass lead: \(leadMs) ms", value: $leadMs, in: 0...300, step: 10)
+            Stepper("Bass lead (\(routeProfiles.currentRouteName)): \(routeProfiles.currentLeadMs) ms",
+                    value: Binding(
+                        get: { routeProfiles.currentLeadMs },
+                        set: { routeProfiles.setLeadMs($0) }
+                    ),
+                    in: 0...300, step: 10)
             #endif
-            Text("Thump before the explosion? Raise receiver delay. Thump after? Raise bass lead (holds the headset audio and picture back so the sub catches up).")
+            if routeProfiles.savedRoutes.count > 1 {
+                ForEach(routeProfiles.savedRoutes, id: \.name) { entry in
+                    LabeledContent(
+                        entry.name == routeProfiles.currentRouteName ? "\(entry.name) (active)" : entry.name,
+                        value: "\(entry.leadMs) ms"
+                    )
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                }
+            }
+            Button {
+                showCalibration = true
+            } label: {
+                Label("Calibrate subwoofer sync & tone…", systemImage: "tuningfork")
+            }
+            Text("Thump before the explosion? Raise receiver delay. Thump after? Raise bass lead (holds the headset audio and picture back so the sub catches up). Bass lead is saved per audio output route.")
                 .font(.footnote).foregroundStyle(.secondary)
         } header: {
             Label("Subwoofer receiver", systemImage: "hifispeaker")
@@ -235,6 +341,11 @@ struct SettingsView: View {
             Toggle("Stream log live to computer", isOn: $diagLive)
                 .onChange(of: diagLive, initial: true) { _, on in
                     DiagLog.shared.setLive(url: on ? URL(string: diagUploadURL) : nil)
+                }
+                .onChange(of: diagUploadURL) { _, urlString in
+                    if diagLive {
+                        DiagLog.shared.setLive(url: URL(string: urlString))
+                    }
                 }
             Toggle("Timestamped frame pacing", isOn: $timestampedFrames)
                 .id("framePacing")
@@ -277,7 +388,13 @@ struct SettingsView: View {
     private var about: some View {
         Section {
             LabeledContent("Version", value: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?")
-            LabeledContent("Player", value: "KSPlayer · FFmpeg 6.1 (patched)")
+            LabeledContent("Player", value: "KSPlayer · FFmpeg 9.1 (patched)")
+            if let expiry = SideloadExpiry.current {
+                LabeledContent("Sideload certificate") {
+                    Text(expiry.summaryText)
+                        .foregroundStyle(expiry.isExpiringSoon ? Color.orange : Color.secondary)
+                }
+            }
             Text("Free-account sideloads expire after 7 days; reinstall from iloader to renew.")
                 .font(.footnote).foregroundStyle(.secondary)
         } header: {
@@ -321,8 +438,8 @@ struct AdjustRow: View {
         HStack {
             Text("\(title): \(value) \(unit)")
             Spacer()
-            Button("−10", action: minus)
-            Button("+10", action: plus)
+            Button("−10", action: minus).buttonStyle(.bordered)
+            Button("+10", action: plus).buttonStyle(.bordered)
         }
     }
 }
@@ -331,14 +448,26 @@ struct AdjustRow: View {
 struct SleepTimerRow: View {
     @EnvironmentObject private var library: LibraryStore
     var body: some View {
-        HStack {
-            Text(library.sleepTimerEnd.map { "Sleep timer: \(Int(max(0, $0.timeIntervalSinceNow / 60))) min left" } ?? "Sleep timer")
-            Spacer()
-            if library.sleepTimerEnd != nil {
-                Button("Off") { library.sleepTimerEnd = nil }
+        TimelineView(.periodic(from: .now, by: 30)) { context in
+            if let end = library.sleepTimerEnd, end > context.date {
+                HStack {
+                    let mins = max(1, Int(ceil(end.timeIntervalSince(context.date) / 60)))
+                    Text("Sleep timer: \(mins) min left")
+                    Spacer()
+                    Button("Off") { library.sleepTimerEnd = nil }
+                        .buttonStyle(.bordered)
+                }
             } else {
-                ForEach([30, 60, 90], id: \.self) { m in
-                    Button("\(m)m") { library.sleepTimerEnd = Date().addingTimeInterval(TimeInterval(m * 60)) }
+                Picker("Sleep timer", selection: Binding(
+                    get: { 0 },
+                    set: { mins in
+                        library.sleepTimerEnd = mins > 0 ? Date().addingTimeInterval(TimeInterval(mins * 60)) : nil
+                    }
+                )) {
+                    Text("Off").tag(0)
+                    Text("30 min").tag(30)
+                    Text("60 min").tag(60)
+                    Text("90 min").tag(90)
                 }
             }
         }

@@ -192,8 +192,6 @@ public final class MEPlayerItem: Sendable {
                 return false
             }
         }
-        seek(time: currentPlaybackTime) { _ in
-        }
         return true
     }
 }
@@ -498,23 +496,32 @@ extension MEPlayerItem {
     }
 
     private func readThread() {
+        allPlayerItemTracks.forEach { $0.decode() }
         if state == .opened {
             if options.startPlayTime > 0 {
-                let timestamp = startTime + CMTime(seconds: options.startPlayTime)
-                let flags = seekByBytes ? AVSEEK_FLAG_BYTE : 0
+                let timestamp = startTime + CMTime(seconds: options.startPlayTime, preferredTimescale: CMTimeScale(AV_TIME_BASE))
                 let seekStartTime = CACurrentMediaTime()
-                let result = avformat_seek_file(formatCtx, -1, Int64.min, timestamp.value, Int64.max, flags)
+                if seekByBytes {
+                    let bitRate = formatCtx?.pointee.bit_rate ?? 0
+                    let byteRate: Int64 = bitRate > 0 ? bitRate / 8 : 180_000
+                    let byteOffset = Int64(options.startPlayTime * Double(byteRate))
+                    _ = avformat_seek_file(formatCtx, -1, Int64.min, byteOffset, Int64.max, AVSEEK_FLAG_BYTE)
+                } else {
+                    let targetUs = Int64(timestamp.seconds * Double(AV_TIME_BASE))
+                    _ = avformat_seek_file(formatCtx, -1, Int64.min, targetUs, Int64.max, 0)
+                }
                 audioClock.time = timestamp
                 videoClock.time = timestamp
                 KSLog("start PlayTime: \(timestamp.seconds) spend Time: \(CACurrentMediaTime() - seekStartTime)")
             }
             state = .reading
         }
-        allPlayerItemTracks.forEach { $0.decode() }
         while [MESourceState.paused, .seeking, .reading].contains(state) {
-            if state == .paused {
+            condition.lock()
+            while state == .paused {
                 condition.wait()
             }
+            condition.unlock()
             if state == .seeking {
                 let seekToTime = seekTime
                 let time = mainClock().time
@@ -673,16 +680,20 @@ extension MEPlayerItem {
     }
 
     private func pause() {
+        condition.lock()
         if state == .reading {
             state = .paused
         }
+        condition.unlock()
     }
 
     private func resume() {
+        condition.lock()
         if state == .paused {
             state = .reading
             condition.signal()
         }
+        condition.unlock()
     }
 }
 
@@ -716,8 +727,14 @@ extension MEPlayerItem: MediaPlayback {
     }
 
     public func shutdown() {
-        guard state != .closed else { return }
+        condition.lock()
+        guard state != .closed else {
+            condition.unlock()
+            return
+        }
         state = .closed
+        condition.broadcast()
+        condition.unlock()
         av_packet_free(&outputPacket)
         stopRecord()
         // 故意循环引用。等结束了。才释放
@@ -750,7 +767,9 @@ extension MEPlayerItem: MediaPlayback {
             closeOperation.addDependency(openOperation)
         }
         operationQueue.addOperation(closeOperation)
-        condition.signal()
+        condition.lock()
+        condition.broadcast()
+        condition.unlock()
         if options.syncDecodeVideo || options.syncDecodeAudio {
             DispatchQueue.global().async { [weak self] in
                 self?.allPlayerItemTracks.forEach { $0.shutdown() }
@@ -766,20 +785,27 @@ extension MEPlayerItem: MediaPlayback {
     }
 
     public func seek(time: TimeInterval, completion: @escaping ((Bool) -> Void)) {
-        if state == .reading || state == .paused {
+        condition.lock()
+        let prevState = state
+        if prevState == .reading || prevState == .paused {
             seekTime = time
             state = .seeking
             seekingCompletionHandler = completion
             condition.broadcast()
+            condition.unlock()
             allPlayerItemTracks.forEach { $0.seek(time: time) }
-        } else if state == .finished {
+        } else if prevState == .finished {
             seekTime = time
             state = .seeking
             seekingCompletionHandler = completion
+            condition.unlock()
             read()
-        } else if state == .seeking {
+        } else if prevState == .seeking {
             seekTime = time
             seekingCompletionHandler = completion
+            condition.unlock()
+        } else {
+            condition.unlock()
         }
         isAudioStalled = audioTrack == nil
     }

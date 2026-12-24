@@ -17,9 +17,33 @@ struct PlayerView: View {
             if let resolved, let url = library.url(for: resolved) {
                 switch library.effectiveBackend(for: resolved) {
                 case .ffmpeg:
-                    FFmpegPlayerView(item: resolved, url: url) {
-                        if library.autoplayNext, let next = library.next(after: item) { onPlayNext?(next) }
-                    }
+                    FFmpegPlayerView(
+                        item: resolved,
+                        url: url,
+                        onFinished: {
+                            guard !library.playback.stoppedBySleepTimer, library.autoplayNext else { return }
+                            if resolved.source == .nuvio {
+                                Task {
+                                    if let next = await library.nextNuvioEpisode(after: resolved) {
+                                        onPlayNext?(next)
+                                    }
+                                }
+                            } else if let next = library.next(after: resolved) {
+                                onPlayNext?(next)
+                            }
+                        },
+                        onNextEpisode: {
+                            if resolved.source == .nuvio {
+                                Task {
+                                    if let next = await library.nextNuvioEpisode(after: resolved) {
+                                        onPlayNext?(next)
+                                    }
+                                }
+                            } else if let next = library.next(after: resolved) {
+                                onPlayNext?(next)
+                            }
+                        }
+                    )
                 case .avplayer:
                     AVPlayerBackendView(item: resolved, url: url)
                 }
@@ -35,6 +59,13 @@ struct PlayerView: View {
         .task(id: item.id) {
             resolved = nil
             resolveError = nil
+            // Back from the cinema with the film still running: keep its stream. Asking for a fresh
+            // link (debrid, YouTube) would start it again.
+            if let active = library.playback.item, active.id == item.id,
+               library.playback.session != nil, library.playback.state != .error {
+                resolved = active
+                return
+            }
             DiagLog.log("open \(item.source.rawValue) · \(item.title) · \(item.container ?? "?")/\(item.videoCodec ?? "?") \(item.width ?? 0)x\(item.height ?? 0) \(item.videoRange ?? "") stereo=\(item.stereo?.rawValue ?? "-")", "player")
             do { resolved = try await library.resolve(item) } catch {
                 resolveError = error.localizedDescription
@@ -46,7 +77,16 @@ struct PlayerView: View {
         .toolbar(.hidden, for: .navigationBar)   // the player chrome carries its own title + controls
         #else
         .toolbar {
-            ToolbarItem(placement: .automatic) { StereoPickerMenu(item: item) }
+            if library.effectiveBackend(for: resolved ?? item) == .avplayer {
+                if let next = library.next(after: resolved ?? item) {
+                    ToolbarItem(placement: .automatic) {
+                        Button { onPlayNext?(next) } label: {
+                            Label("Next: \(next.episodeCode)", systemImage: "forward.end.fill")
+                        }
+                    }
+                }
+                ToolbarItem(placement: .automatic) { StereoPickerMenu(item: resolved ?? item) }
+            }
         }
         #endif
     }
@@ -100,6 +140,7 @@ struct AVPlayerBackendView: View {
     let url: URL
 
     @EnvironmentObject private var bassLink: BassLink
+    @EnvironmentObject private var library: LibraryStore
     @StateObject private var controller: PlayerController
 
     init(item: MediaItem, url: URL) {
@@ -127,9 +168,9 @@ struct AVPlayerBackendView: View {
             .padding()
         }
         .onAppear {
+            library.playback.end()
             if bassLink.state == .off { bassLink.start() }
             controller.load(url: url)
-            ImmersiveScreenBridge.shared.pushFrame = nil
             ImmersiveScreenBridge.shared.stereoFormat = .mono
             ImmersiveScreenBridge.shared.avPlayer = controller.player
         }

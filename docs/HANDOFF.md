@@ -20,6 +20,38 @@
 - **Owner's constraints:** no Mac, free Apple ID, Plex token never printed, no PHI in chat,
   don't fork public repos on his behalf without asking (§1).
 
+**Code audit, 2026-12-24 (branch `fix/full-codebase-audit`):** all first-party Swift, the Remote
+Play bridge, the firmware and our KSPlayer changes were read end to end. Everything below is from
+reading the code; **none of it has been tried on the headset, the Apple TV or the board yet.**
+- *Build:* `MTLFXSpatialScaler` needs tvOS **27.2** in the current SDK (was guarded with 27.1).
+- *Cinema:* with auto-open on, leaving the cinema opened it again; coming back to the window
+  fetched a new link and could restart a debrid/YouTube film; Bass lead changes were ignored while
+  no player window existed (`PlaybackController.followLead` now applies them); the smooth recentre
+  cancelled itself.
+- *Playing the same item again* while its window is open (from the start, another version, after an
+  error or the end) did nothing on visionOS: `LibraryStore.needsRestart` + `restartCounter`.
+- *Sync test in the app:* its thump left 100 ms earlier than a film's bass does (the mixer tap hands
+  over 100 ms at a time), so the lead tuned with it was about 100 ms short. A lead found with the
+  calibration *videos* was always right. The 100 ms is derived from the buffer size, not measured.
+- *SMB bridge / YouTube proxy:* the loopback server comes back on the same port after the system
+  closed its socket, so URLs a player already holds keep working.
+- *Sources:* cancelled requests are no longer shown as errors; Plex sign-in survives a 429/5xx while
+  polling; switching Plex server clears the old server's items; Jellyfin's `mov,mp4,…` container
+  lists count as MP4; a torrent item without a debrid service uses the addon's own link or says why
+  not; `smb://` links from outside are refused (FFmpeg has no SMB); a series' "Continue" button
+  goes on after a finished episode instead of offering it again.
+- *Loads owned by a view:* SwiftUI cancels `.task`/`.refreshable` work when a tab changes state (seen
+  on tvOS: the Nuvio tab stayed empty). Library, shelf, Nuvio and YouTube home loads now run in their
+  own task; before, a Plex or Jellyfin library cut off after page 1 looked complete.
+- *Language matching:* a track with a known language code is judged by the code, and short codes
+  match whole words only ("ita" used to match "Digital").
+- *Remote Play:* a cancelled connection no longer overwrites the state of the next one; the films'
+  sub level is restored if the app was killed during a game; renaming a console works.
+- *Receiver:* a device without our service is retried every 5 s instead of in a tight loop; the
+  firmware's dropped-packet count ignores sequence restarts.
+Known and left alone: opening a second, different item leaves the first player window behind as a
+black one; the AVPlayer backend has no resume or progress reporting.
+
 Last updated 2026-11-08 (v0.2.x on `main`). Compiles for visionOS and tvOS. **Installed on the
 owner's Vision Pro on 2026-11-08** (see §1 for the sideloading route). First run found three
 breakages, all fixed on `main` the same day: Plex ("server with the specified host name could
@@ -155,6 +187,65 @@ mode next to the display-link loop, off by default.
   step is a dedicated render thread (report item 4), not more tuning here. Also listen for
   lip sync and Bass lead: they should be unchanged between the modes.
 - *What CI showed:* see §4 risk 14. Smoothness, audio sync and stall immunity are untested.
+
+**PlayStation Remote Play (branch `feature/remote-play`, 2026-11-27; visionOS + tvOS green in CI, simulator screenshots taken, NOT yet run on
+the headset).** New **PlayStation** tab. The owner's PS5 is jailbroken; he wants no PSN at all.
+- *Core:* `Vendor/ChiakiCore` = chiaki-ng's `lib/` (AGPL-3.0 + OpenSSL exception) vendored by
+  `tools/vendor_chiaki.sh` (commits in `UPSTREAM`; never edit `vendor/` by hand, re-run the
+  script). Left out: `remote/holepunch.c`, `aia*.c` (PSN, curl/json-c/miniupnpc/libevent) and the
+  FFmpeg/Pi decoders; `stubs/psn_stubs.c` provides the symbols `session.c` references (never
+  reached: `holepunch_session` is always NULL). `takion.pb.{c,h}` are pre-generated with nanopb.
+  OpenSSL 4.0.3 (`libcrypto`) and Opus come from FFmpegKit's xcframeworks; their headers sit
+  inside the framework slices, so `Package.swift` passes `-I` to the device slice (absolute path
+  from `#filePath`). Checked on Linux: all 41 OpenSSL/Opus symbols chiaki needs exist in
+  FFmpegKit's static libs; the core + bridge build and run under ASan (init, probe, regist
+  start/cancel, session start/stop against 127.0.0.1).
+- *Bridge:* `bridge/include/ChiakiBridge.h` is the only header Swift sees (`import ChiakiCore`):
+  `rp_regist_*` (PIN + 8-byte account ID → regist key + rp key), `rp_wakeup`, `rp_probe`
+  (unicast discovery on 9302 and 987: visionOS blocks broadcast without Apple's multicast
+  entitlement, which a free Apple ID can't get, so consoles are added by IP), `rp_session_*`.
+- *Swift (`BassPlayer/RemotePlay/`):* `RemotePlayController` (app-wide, like
+  `PlaybackController`) owns consoles (keychain, `RemotePlayVault`), pairing, wake-then-connect
+  and the session. `RemotePlayVideoDecoder`: Annex-B → AVCC, VideoToolbox synchronous decode on
+  chiaki's video thread (a failed frame returns false → chiaki asks for a keyframe), frames to
+  `RemotePlayFrameSink` → the window's `AVSampleBufferDisplayLayer` (display immediately) or,
+  while `cinemaShowing`, newest-frame-only to `ImmersiveScreenBridge.pushFrame` on main.
+  `RemotePlayAudio`: Opus PCM → jitter ring (start 40 ms, trim above 160 ms) →
+  `AVAudioSourceNode`; mixer tap → `BassExtractor` → `BassLink` (no lead: game bass is ~100 ms
+  late). `RemotePlayInput`: GameController → `rp_controller_state` from the value-changed
+  handler on its own queue; PS/Create/Options have `preferredSystemGestureState = .disabled`;
+  rumble via two CHHaptic continuous players; DualSense trigger effects 0x21/0x25/0x26 mapped to
+  `GCDualSenseAdaptiveTrigger` modes (approximate). Motion is off by default (axes unverified).
+- *Payload pairing:* `PayloadPairing` downloads `rp-get-pin.elf` from idlesauce's latest
+  GitHub release (the repo has no licence, so it is not bundled), sends it over TCP to 9021 and
+  parses `Pin code: 1234 5678` / `Account ID: <base64>` from the loader's stdout on the same
+  socket; the socket stays open until pairing finishes (the payload keeps the PIN valid).
+  **On firmware 13.40 this payload fails** ("process received signal 17 but SIGTRAP was
+  expected" — its ptrace call into ShellUI is refused, rebuilt or not). The owner's PS5 was
+  paired with francoataffarel/ActRemoteLink's `pin` payload instead (libSceRemoteplay, no
+  ptrace; PIN printed and shown as a notification) and the PIN entered by hand. The released
+  OffAct also crashes on 13.40; a rebuild against the current ps5-payload-dev toolchain works.
+- *First run on hardware (2026-11-28/29, PS5 13.40, PR #1):* audio was choppy because
+  `ChiakiSession` wrapped only `frames` Int16s of the stereo PCM (chiaki's count is per
+  channel) — half of every packet reached the ring buffer; fixed. The controller's PS button
+  opens the visionOS menu whatever `preferredSystemGestureState` says, so the stream strip and
+  the cinema panel have an on-screen PS button. `RemotePlayUpscaler` (MetalFX spatial, 4K,
+  SDR → BGRA/709, HDR → ARGB2101010 BT.2020/PQ; Core Image flipped vertically into the Metal
+  texture, output colour-tagged) works on device for SDR; HDR not yet seen on hardware.
+  Open: games react to a thumb resting on the touchpad (diagnostic logging of touchpad clicks
+  and touches is in), and the app's wake-from-rest didn't wake the console (check the PS5's
+  rest-mode network settings first).
+- *Windows:* stream window `RemotePlayWindow.id`; closing it (scene disconnect) ends the
+  session unless `cinemaShowing`. Cinema: the window's Cinema button opens the space and
+  dismisses the window; `ImmersiveScreenModel.noteClosed` calls
+  `RemotePlayController.noteCinemaClosed`, which reopens it. The cinema's own control panel still
+  shows film controls (inert during Remote Play). `.handlesGameControllerEvents(matching:
+  .gamepad)` on the stream window and the cinema space (visionOS 2+ otherwise routes the
+  controller to system UI); Info.plist has `GCSupportsControllerUserInteraction` + ExtendedGamepad.
+- *Log:* category `rp` (app) and `chiaki` (core). A `stream:` line every 10 s: size, codec, fps,
+  decoded/failed/lost, audio buffer, underruns, trims, frames sent to the cinema.
+- *First headset test:* add the PS5 by IP → payload pairing → Play. Check the `chiaki` lines for
+  the handshake, then `decoder ready`, then `stream:` fps near 60 and `failed` flat.
 
 ## 1. The owner and their constraints
 
@@ -319,6 +410,12 @@ marked "Bass Player patch" in the source):
 - `MEPlayer/KSMEPlayer.swift` — passes `playbackRate` and the start of a seek to the view;
   leaves the layer's control timebase alone while the pump owns it.
 - `AVPlayer/KSOptions.swift` — `videoDelay` behind a lock (read by the pump).
+- `MEPlayer/VideoFrameTransform.swift` (new) — app hook over every hardware frame as it leaves
+  the decoder; called in `MEPlayerItemTrack` before the frame joins the output queue (decode
+  thread), so the window, the cinema frame sink and the timestamped pump get the adjusted frame
+  with no display-time work. (It first ran in `MetalPlayView.draw`: ~5 ms per frame on the main
+  thread and a worse start-up stutter when the cinema opened.) Bass Player's picture adjustment
+  (`Player/PictureAdjustments.swift`) installs it at launch.
 
 ### FFmpegKit (Vendor/FFmpegKit)
 **Current (branch `ffmpeg-9.1`, 2026-11-21): FFmpeg n9.1 compiled by our own workflow, release
