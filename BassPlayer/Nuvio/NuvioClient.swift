@@ -292,8 +292,17 @@ final class NuvioClient: ObservableObject {
 
     // MARK: - Home rows
 
+    /// Runs in a task of its own: tvOS cancels a tab's `.task` while the tab is still on screen, and
+    /// a load that died with it left the page empty.
     func loadRows(ifOlderThan age: TimeInterval = 0) async {
-        if age > 0, let t = rowsLoadedAt, Date().timeIntervalSince(t) < age, !rows.isEmpty { return }
+        if age > 0 {
+            if isLoadingRows { return }
+            if let t = rowsLoadedAt, Date().timeIntervalSince(t) < age, !rows.isEmpty { return }
+        }
+        await Task { await fetchRows() }.value
+    }
+
+    private func fetchRows() async {
         rowsGeneration += 1
         let generation = rowsGeneration
         isLoadingRows = true
@@ -313,8 +322,7 @@ final class NuvioClient: ObservableObject {
             }
             for await (i, row) in group { if let row { result[i] = row } }
         }
-        // A cancelled load (tab left) got no answers either, which says nothing about the addons.
-        guard generation == rowsGeneration, !Task.isCancelled else { return }
+        guard generation == rowsGeneration else { return }
         rows = result.keys.sorted().compactMap { result[$0] }
         rowsLoadedAt = rows.isEmpty ? nil : Date()
         errorMessage = rows.isEmpty && !addons.isEmpty ? "No catalogue answered. Check the addons." : nil

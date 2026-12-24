@@ -34,7 +34,8 @@ struct YouTubeView: View {
                     query = q
                     submit(q)
                 } else if signedIn, youtube.items.isEmpty, youtube.feed == .search, youtube.lastQuery.isEmpty {
-                    await youtube.load(feed: .home)
+                    // Not in this view's task: if that is cancelled the feed would stay empty.
+                    Task { await youtube.load(feed: .home) }
                 }
             }
             .onChange(of: signedIn) { _, now in
@@ -182,7 +183,7 @@ struct YouTubeView: View {
                 .padding(.horizontal, Metrics.pagePadding)
                 .padding(.bottom, Metrics.pagePadding)
             }
-            .refreshable { await youtube.loadLibrary() }
+            .refreshable { await Task { await youtube.loadLibrary() }.value }
         }
     }
 

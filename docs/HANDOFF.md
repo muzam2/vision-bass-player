@@ -40,6 +40,9 @@ reading the code; **none of it has been tried on the headset, the Apple TV or th
   lists count as MP4; a torrent item without a debrid service uses the addon's own link or says why
   not; `smb://` links from outside are refused (FFmpeg has no SMB); a series' "Continue" button
   goes on after a finished episode instead of offering it again.
+- *Loads owned by a view:* SwiftUI cancels `.task`/`.refreshable` work when a tab changes state (seen
+  on tvOS: the Nuvio tab stayed empty). Library, shelf, Nuvio and YouTube home loads now run in their
+  own task; before, a Plex or Jellyfin library cut off after page 1 looked complete.
 - *Language matching:* a track with a known language code is judged by the code, and short codes
   match whole words only ("ita" used to match "Digital").
 - *Remote Play:* a cancelled connection no longer overwrites the state of the next one; the films'

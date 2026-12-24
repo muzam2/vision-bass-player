@@ -184,7 +184,7 @@ struct NASFolderView: View {
             }
         }
         .task(id: location) { await load() }
-        .refreshable { await load() }
+        .refreshable { await Task { await load() }.value }
     }
 
     private func videoRow(_ e: NASEntry) -> some View {
@@ -243,8 +243,14 @@ struct NASFolderView: View {
 
     private func load() async {
         loading = true; error = nil
-        do { entries = try await nas.list(share: location.share, path: location.path) }
-        catch { self.error = error.localizedDescription }
+        do {
+            let found = try await nas.list(share: location.share, path: location.path)
+            if Task.isCancelled { return }      // another folder, or the page is gone
+            entries = found
+        } catch {
+            if Task.isCancelled || error.isCancellation { return }
+            self.error = error.localizedDescription
+        }
         loading = false
     }
 }

@@ -466,7 +466,7 @@ struct ShelfGridView: View {
         }
         .navigationTitle(link.kind.title)
         .task { await load() }
-        .refreshable { await load() }
+        .refreshable { await Task { await load() }.value }
     }
 
     private func load() async {
@@ -545,7 +545,7 @@ struct ShowEpisodesView: View {
         }
         .navigationTitle(show.title)
         .task { await load(refresh: false) }
-        .refreshable { await load(refresh: true) }
+        .refreshable { await Task { await load(refresh: true) }.value }
     }
 
     private var header: some View {

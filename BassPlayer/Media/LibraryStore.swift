@@ -185,7 +185,13 @@ final class LibraryStore: ObservableObject {
         }
     }
 
+    /// In a task of its own. SwiftUI cancels a view's `.task` or `.refreshable` when the tab or the
+    /// list changes under it, and a library cut off after its first page looks complete.
     func refresh(_ source: MediaSource) async {
+        await Task { await loadNow(source) }.value
+    }
+
+    private func loadNow(_ source: MediaSource) async {
         switch source {
         case .jellyfin: await jellyfin.loadLibrary()
         case .plex: await plex.loadLibrary()
@@ -236,11 +242,13 @@ final class LibraryStore: ObservableObject {
     /// Reload a server's Home rows; `ifOlderThan` skips the reload when they are fresh enough.
     func refreshShelves(_ source: MediaSource, ifOlderThan age: TimeInterval = 0) async {
         if age > 0, !shelves(for: source).isEmpty, let t = shelvesLoadedAt[source], Date().timeIntervalSince(t) < age { return }
-        switch source {
-        case .jellyfin: await jellyfin.loadShelves()
-        case .plex: await plex.loadShelves()
-        default: break
-        }
+        await Task {      // not the view's task, see `refresh`
+            switch source {
+            case .jellyfin: await jellyfin.loadShelves()
+            case .plex: await plex.loadShelves()
+            default: break
+            }
+        }.value
         if !shelves(for: source).isEmpty {
             shelvesLoadedAt[source] = Date()
         }
