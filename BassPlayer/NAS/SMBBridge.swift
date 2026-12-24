@@ -154,7 +154,8 @@ final class SMBBridge: @unchecked Sendable {
             guard let name = attrs[.nameKey] as? String, name != ".", name != ".." else { return nil }
             let isDir = (attrs[.isDirectoryKey] as? Bool) ?? false
             let size = (attrs[.fileSizeKey] as? Int64) ?? Int64((attrs[.fileSizeKey] as? Int) ?? 0)
-            return NASEntry(name: name, isDirectory: isDir, size: size, path: path.isEmpty ? name : path + "/" + name)
+            return NASEntry(name: name, isDirectory: isDir, size: size, path: path.isEmpty ? name : path + "/" + name,
+                            modifiedDate: attrs[.contentModificationDateKey] as? Date)
         }
         .sorted { ($0.isDirectory ? 0 : 1, $0.name.lowercased()) < ($1.isDirectory ? 0 : 1, $1.name.lowercased()) }
     }
@@ -457,6 +458,9 @@ final class LoopbackHTTPServer: @unchecked Sendable {
     private let condition = NSCondition()
     private var listener: NWListener?
     private var port: UInt16?
+    /// Port of the last working listener. The system closes the socket while the app is suspended;
+    /// URLs already handed to a player only work again if the server returns on the same port.
+    private var lastPort: UInt16?
     private var starting = false
 
     init(name: String = "smb bridge", logCategory: String = "nas", queueLabel: String = "bassplayer.smb.http") {
@@ -467,6 +471,10 @@ final class LoopbackHTTPServer: @unchecked Sendable {
 
     /// Start listening if needed; returns the port (nil if the listener could not start).
     func ensureStarted() -> UInt16? {
+        startListening() ?? startListening()   // the second try may use another port
+    }
+
+    private func startListening() -> UInt16? {
         condition.lock()
         if let port {
             condition.unlock()
@@ -475,7 +483,7 @@ final class LoopbackHTTPServer: @unchecked Sendable {
         if !starting && listener == nil {
             do {
                 let params = NWParameters.tcp
-                params.requiredLocalEndpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: .any)
+                params.requiredLocalEndpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: lastPort.flatMap { NWEndpoint.Port(rawValue: $0) } ?? .any)
                 params.allowLocalEndpointReuse = true
                 let l = try NWListener(using: params)
                 l.newConnectionHandler = { [weak self] c in self?.accept(c) }
@@ -486,6 +494,7 @@ final class LoopbackHTTPServer: @unchecked Sendable {
                         self.condition.lock()
                         if self.listener === l {
                             self.port = l.port?.rawValue
+                            self.lastPort = self.port
                             self.starting = false
                             self.condition.broadcast()
                         }
@@ -493,14 +502,21 @@ final class LoopbackHTTPServer: @unchecked Sendable {
                         DiagLog.log("\(self.name) listening on 127.0.0.1:\(l.port?.rawValue ?? 0)", self.logCategory)
                     case .failed(let e):
                         DiagLog.log("\(self.name) listener failed: \(e)", self.logCategory)
+                        var restart = false
                         self.condition.lock()
                         if self.listener === l {
+                            // A listener that had been working comes back on its port. One that never
+                            // got its old port gives that port up; a fresh port that fails is final.
+                            restart = self.port != nil || self.lastPort != nil
+                            if self.port == nil { self.lastPort = nil }
                             self.listener = nil
                             self.port = nil
                             self.starting = false
                             self.condition.broadcast()
                         }
                         self.condition.unlock()
+                        l.cancel()
+                        if restart { self.queue.async { _ = self.ensureStarted() } }
                     case .cancelled:
                         self.condition.lock()
                         if self.listener === l {
@@ -519,6 +535,7 @@ final class LoopbackHTTPServer: @unchecked Sendable {
                 l.start(queue: queue)
                 condition.lock()
             } catch {
+                lastPort = nil
                 condition.unlock()
                 DiagLog.log("\(name) could not start: \(error)", logCategory)
                 return nil

@@ -181,6 +181,8 @@ final class RemotePlayInput: @unchecked Sendable {
             self.observers = []
             self.detachOnQueue()
             self.session = nil
+            self._controllerName = nil
+            self._onControllerChange?(nil)
         }
     }
 

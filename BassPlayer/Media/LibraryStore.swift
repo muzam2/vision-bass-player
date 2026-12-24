@@ -99,6 +99,9 @@ final class LibraryStore: ObservableObject {
     @Published var nowPlaying: MediaItem?
     /// Bumped on every `play(_:)` so the same item can be played again.
     @Published private(set) var playCounter = 0
+    /// Bumped by `play(_:)` when the item is already in a player window but has to start again:
+    /// opening that window again only brings it to the front.
+    @Published private(set) var restartCounter = 0
     @Published var showEpisodes: Bool { didSet { defaults.set(showEpisodes, forKey: "lib.showEpisodes") } }
     @Published var autoplayNext: Bool { didSet { defaults.set(autoplayNext, forKey: "lib.autoplayNext") } }
     @Published var resumePlayback: Bool { didSet { defaults.set(resumePlayback, forKey: "lib.resume") } }
@@ -295,9 +298,37 @@ final class LibraryStore: ObservableObject {
         if let key = toPlay.parentShowKey, toPlay.source == .plex || toPlay.source == .jellyfin {
             Task { _ = try? await episodes(showKey: key, source: toPlay.source) }
         }
+        let restart = needsRestart(toPlay, fromStart: fromStart)
+        if restart, playback.item?.id == toPlay.id {
+            playback.end()
+            // Ending saves the position it had reached; "from start" means not this time.
+            if fromStart { clearPosition(for: item) }
+        }
         pendingOpenCinema = openInCinema
         nowPlaying = toPlay
+        if restart { restartCounter += 1 }
         playCounter += 1
+    }
+
+    /// Playing what is already playing just brings it to the front, unless it was asked for from
+    /// the start, in another version or stream, or the running one has ended or failed.
+    private func needsRestart(_ item: MediaItem, fromStart: Bool) -> Bool {
+        func otherStream(than old: MediaItem) -> Bool {
+            guard item.source != .youtube, item.source != .nas else { return false }   // one file each
+            if let new = item.nuvioStream?.infoHash, let was = old.nuvioStream?.infoHash {
+                return new != was || item.nuvioStream?.fileIdx != old.nuvioStream?.fileIdx   // links to it change
+            }
+            if let new = item.directURL { return Self.stripCredentials(from: new) != Self.stripCredentials(from: old.directURL) }
+            return item.nuvioStream?.infoHash != old.nuvioStream?.infoHash
+        }
+        if let active = playback.item {
+            guard active.id == item.id else { return false }
+            return fromStart || playback.state == .error || playback.state == .playedToTheEnd || otherStream(than: active)
+        }
+        guard let last = nowPlaying, last.id == item.id else { return false }
+        // AVPlayer films are not known to `playback`; with FFmpeg nothing is running here (the
+        // stream could not be fetched), so try again.
+        return effectiveBackend(for: item) == .ffmpeg || fromStart || otherStream(than: last)
     }
 
     /// Fraction watched (0...1) from the locally saved position, or nil when unknown/unstarted.
@@ -596,10 +627,18 @@ final class LibraryStore: ObservableObject {
         return item.stereo ?? .mono
     }
 
-    /// MV-HEVC needs AVPlayer (FFmpeg 6.1 decodes only the base view); everything else honours the setting.
+    /// MV-HEVC needs AVPlayer (our FFmpeg path decodes only the base view); everything else honours the setting.
     func effectiveBackend(for item: MediaItem) -> PlayerBackend {
         if effectiveStereo(for: item) == .mvHEVC { return .avplayer }
         if item.source == .nas || item.source == .nuvio { return .ffmpeg }   // smb://, basic auth, addon streams
         return backend
+    }
+}
+
+extension Error {
+    /// The request was called off (view gone, newer search), which is not worth an error message.
+    /// `URLSession` reports that as `URLError.cancelled`, not as `CancellationError`.
+    var isCancellation: Bool {
+        self is CancellationError || (self as? URLError)?.code == .cancelled
     }
 }

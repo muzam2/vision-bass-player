@@ -205,7 +205,7 @@ struct RemotePlayView: View {
                 ForEach([10_000, 15_000, 20_000, 30_000, 40_000], id: \.self) { Text("\($0 / 1000) Mbit/s").tag($0) }
             }
             #if canImport(MetalFX)
-            if #available(visionOS 1.0, tvOS 27.1, *) {
+            if #available(visionOS 1.0, tvOS 27.2, *) {
                 Toggle("4K upscaling (MetalFX)", isOn: $rp.settings.upscale4K)
             }
             #endif
@@ -430,8 +430,11 @@ struct RemotePlayConsoleView: View {
 
     private func consoleSection(_ c: PSConsole) -> some View {
         Section {
-            TextField("Name", text: Binding(get: { rp.console(consoleID)?.name ?? "" }, set: { v in
-                if var x = rp.console(consoleID) { x.name = v; rp.update(x) }
+            TextField("Name", text: Binding(get: {
+                guard let x = rp.console(consoleID) else { return "" }
+                return x.customName ?? x.displayName
+            }, set: { v in
+                if var x = rp.console(consoleID) { x.customName = v; rp.update(x) }
             }))
             TextField("Address", text: Binding(get: { rp.console(consoleID)?.host ?? "" }, set: { v in
                 if var x = rp.console(consoleID) { x.host = v.trimmingCharacters(in: .whitespaces); rp.update(x) }

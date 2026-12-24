@@ -200,7 +200,7 @@ final class RemotePlayController: ObservableObject {
                     if let r {
                         var changed = false
                         if r.isPS5 != updated.isPS5 { updated.isPS5 = r.isPS5; changed = true }
-                        if let n = r.name, updated.nickname == nil, updated.name != n { updated.name = n; changed = true }
+                        if let n = r.name, updated.nickname == nil, !updated.isRenamed, updated.name != n { updated.name = n; changed = true }
                         if changed { self.update(updated) }
                     }
                 }
@@ -268,21 +268,23 @@ final class RemotePlayController: ObservableObject {
     }
 
     private func run(_ console: PSConsole) async {
-        // Wake it first if it is in rest mode (or we don't know).
-        state = .waking
+        // Wake it first if it is in rest mode (or we don't know). `connect` has set `.waking`; once
+        // cancelled, leave `state` alone: `disconnect` reset it and a new attempt may own it.
         let host = console.host
         var probe = await Task.detached { Chiaki.probe(host: host) }.value
+        if Task.isCancelled { return }   // don't wake a console nobody is waiting for
         if probe?.state != .ready {
             DiagLog.log("waking \(console.displayName) (state \(String(describing: probe?.state)))", "rp")
             if let e = await Task.detached(operation: { Chiaki.wake(console) }).value {
                 DiagLog.log("wake-up failed: \(e)", "rp")
             }
             for _ in 0..<40 {
-                if Task.isCancelled { state = .idle; return }
+                if Task.isCancelled { return }
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
                 probe = await Task.detached { Chiaki.probe(host: host, timeoutMs: 800) }.value
                 if probe?.state == .ready { break }
             }
+            if Task.isCancelled { return }
             guard probe?.state == .ready else {
                 state = .failed("The console didn't wake up. Is it on the same network and set to allow Remote Play from rest mode?")
                 return
@@ -290,7 +292,7 @@ final class RemotePlayController: ObservableObject {
             // A freshly woken PS5 needs a moment before it accepts a session.
             try? await Task.sleep(nanoseconds: 2_000_000_000)
         }
-        if Task.isCancelled { state = .idle; return }
+        if Task.isCancelled { return }
         state = .connecting
         hostStates[console.id] = .ready
 
@@ -300,10 +302,10 @@ final class RemotePlayController: ObservableObject {
         let sink = frameSink
         // 4K upscaling (MetalFX spatial, SDR and HDR) with the picture controls applied in the
         // same pass. With upscaling off or unavailable the picture controls still apply, at
-        // native resolution. MetalFX needs visionOS 1 / tvOS 27.1.
+        // native resolution. MetalFX needs visionOS 1 / tvOS 27.2.
         var upscale: (CVPixelBuffer) -> CVPixelBuffer? = { _ in nil }
         #if canImport(MetalFX)
-        if settings.upscale4K, #available(visionOS 1.0, tvOS 27.1, iOS 16.0, macOS 13.0, *) {
+        if settings.upscale4K, #available(visionOS 1.0, tvOS 27.2, iOS 16.0, macOS 13.0, *) {
             let upscaler = RemotePlayUpscaler()
             upscale = { upscaler?.upscale($0) }
             DiagLog.log("4K upscaling requested; upscaler built=\(upscaler != nil)", "rp")
@@ -432,9 +434,20 @@ final class RemotePlayController: ObservableObject {
         session?.requestKeyframe()
     }
 
+    private static let movieSubKey = "rp.movieSubLevelDb"
+
+    /// The app went away in the middle of a game, so the films' sub level was never put back.
+    /// Called once at launch.
+    static func restoreMovieSubAfterInterruptedGame(_ link: BassLink) {
+        guard let level = UserDefaults.standard.object(forKey: movieSubKey) as? Double else { return }
+        UserDefaults.standard.removeObject(forKey: movieSubKey)
+        link.levelDb = level
+    }
+
     private func applyGamingSubIfNeeded() {
         guard separateSubLevel, savedMovieSub == nil, let link = BassLinkHolder.shared else { return }
         savedMovieSub = (link.levelDb, link.muted)
+        UserDefaults.standard.set(link.levelDb, forKey: Self.movieSubKey)
         link.levelDb = gamingSubLevelDb
         link.muted = gamingSubMuted
         DiagLog.log("applied gaming sub preset: \(BassLink.levelLabel(gamingSubLevelDb)), muted=\(gamingSubMuted)", "rp")
@@ -443,6 +456,7 @@ final class RemotePlayController: ObservableObject {
     private func restoreMovieSubIfNeeded() {
         guard let saved = savedMovieSub else { return }
         savedMovieSub = nil
+        UserDefaults.standard.removeObject(forKey: Self.movieSubKey)
         if let link = BassLinkHolder.shared {
             link.levelDb = saved.levelDb
             link.muted = saved.muted
@@ -456,6 +470,7 @@ final class RemotePlayController: ObservableObject {
         input.stop()
         controllerBatteryPercent = nil
         controllerLowBattery = false
+        loginPinRequest = nil
         restoreMovieSubIfNeeded()
         let session = self.session
         let audio = self.audio

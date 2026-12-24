@@ -33,6 +33,7 @@ final class PlaybackController: ObservableObject {
     private var sessionSink: AnyCancellable?
     private weak var library: LibraryStore?
     private var leadMs = 0
+    private var leadSink: AnyCancellable?
     private var appliedAudioPrefsURL: URL?
     private var appliedSubPrefsURL: URL?
     private var subtitlePrefTask: Task<Void, Never>?
@@ -74,11 +75,12 @@ final class PlaybackController: ObservableObject {
         coordinator.onStateChanged = { [weak self] layer, state in
             Task { @MainActor in self?.handle(state: state, layer: layer) }
         }
-        coordinator.onFinish = { [weak self] _, error in
+        coordinator.onFinish = { [weak self] layer, error in
             guard let error else { return }
             let text = (error as NSError).localizedDescription
             Task { @MainActor in
-                self?.lastError = text
+                guard let self, self.coordinator.playerLayer === layer else { return }
+                self.lastError = text
                 DiagLog.log("player error: \(error)", "playback")
             }
         }
@@ -140,6 +142,9 @@ final class PlaybackController: ObservableObject {
         appliedSubPrefsURL = nil
         stoppedBySleepTimer = false
         cachedNextEpisode = nil
+        #if os(visionOS)
+        pausedForBackground = false
+        #endif
         let s = FFmpegSession(bassLink: BassLinkHolder.shared)
         s.configure(for: item)
         if library.subtitleMode == .off {
@@ -151,6 +156,8 @@ final class PlaybackController: ObservableObject {
         self.url = url
         self.library = library
         self.leadMs = leadMs
+        s.onReopen = { [weak self] in self?.appliedAudioPrefsURL = nil }
+        followLead()
         state = .initialized
         lastError = nil
         s.start(coordinator: coordinator, leadMs: leadMs, item: item, library: library)
@@ -183,6 +190,17 @@ final class PlaybackController: ObservableObject {
         }
         DiagLog.log("begin \(item.source.rawValue) · \(item.title)", "playback")
         return s
+    }
+
+    /// Apply lead changes (slider, or another audio route with its own lead) to the running film.
+    /// Done here and not in the player view, which does not exist while the cinema is open.
+    private func followLead() {
+        guard leadSink == nil else { return }
+        leadSink = BassRouteProfiles.shared.$currentLeadMs.sink { [weak self] ms in
+            guard let self, ms != self.leadMs else { return }
+            self.leadMs = ms
+            self.session?.setLead(ms: ms)
+        }
     }
 
     /// Stop playback and release the player.
@@ -221,6 +239,7 @@ final class PlaybackController: ObservableObject {
     }
 
     private func handle(state: KSPlayerState, layer: KSPlayerLayer) {
+        guard layer === coordinator.playerLayer else { return }   // late news from a player already released
         self.state = state
         DiagLog.log("state \(state)", "playback")
         if state == .playedToTheEnd {
@@ -429,12 +448,21 @@ enum LanguageMatch {
         if let code, !code.isEmpty {
             let codeAliases = aliases(for: code)
             if !want.isDisjoint(with: codeAliases) { return true }
+            // A language we know, and not the wanted one: the name can only mislead.
+            if groups.contains(where: { !codeAliases.isDisjoint(with: $0) }) { return false }
         }
         let lowerName = name.lowercased()
         let tokens = Set(lowerName.components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty })
         for alias in want {
-            if alias.count >= 3 && lowerName.contains(alias) { return true }
-            if tokens.contains(alias) { return true }
+            if alias.count > 3 || !alias.allSatisfy(\.isASCII) {
+                if lowerName.contains(alias) { return true }
+            } else if alias.count == 3 {
+                // Whole words only: "ita" is in "digital", "spa" in "spatial".
+                if tokens.contains(alias) { return true }
+            } else if tokens.count <= 2, tokens.contains(alias) {
+                // Two-letter codes are also everyday words ("it", "no", "he"): short names only.
+                return true
+            }
         }
         return false
     }

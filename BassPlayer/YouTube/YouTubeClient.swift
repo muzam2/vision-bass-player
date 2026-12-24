@@ -114,7 +114,7 @@ final class YouTubeClient: ObservableObject, MediaServerClient {
                 errorMessage = account.isSignedIn ? "YouTube: nothing in \(newFeed.label) yet." : "YouTube: sign in to see \(newFeed.label)."
             }
         } catch {
-            guard generation == feedGeneration else { return }
+            guard generation == feedGeneration, !error.isCancellation else { return }
             errorMessage = "YouTube: \(error.localizedDescription)"
         }
     }
@@ -132,7 +132,7 @@ final class YouTubeClient: ObservableObject, MediaServerClient {
             continuation = page.continuation
             canLoadMore = continuation != nil
         } catch {
-            guard generation == feedGeneration else { return }
+            guard generation == feedGeneration, !error.isCancellation else { return }
             errorMessage = "YouTube: \(error.localizedDescription)"
         }
     }
@@ -225,7 +225,7 @@ final class YouTubeClient: ObservableObject, MediaServerClient {
             guard generation == feedGeneration else { return }
             lastQuery = q
         } catch {
-            guard generation == feedGeneration else { return }
+            guard generation == feedGeneration, !error.isCancellation else { return }
             errorMessage = "YouTube: \(error.localizedDescription)"
         }
     }

@@ -147,6 +147,7 @@ final class PlexClient: ObservableObject, MediaServerClient {
                 var comps = URLComponents(string: "https://plex.tv/api/v2/pins")!
                 comps.queryItems = [.init(name: "strong", value: "false")]
                 let created = try await send(request(comps.url!, method: "POST"), as: PlexPin.self)
+                try Task.checkCancellation()
                 pinId = created.id
                 pinCode = created.code
                 // Poll until claimed (plex.tv PINs live ~15 minutes).
@@ -159,7 +160,10 @@ final class PlexClient: ObservableObject, MediaServerClient {
                         pin = try await send(request(url), as: PlexPin.self)
                     } catch is URLError {
                         continue
+                    } catch PlexError.http(let code, _) where code == 429 || code >= 500 {
+                        continue            // plex.tv is busy; the code is still good
                     }
+                    try Task.checkCancellation()
                     if let t = pin.authToken, !t.isEmpty {
                         token = t
                         isAwaitingPin = false
@@ -169,8 +173,9 @@ final class PlexClient: ObservableObject, MediaServerClient {
                     }
                 }
                 errorMessage = "Plex code expired. Try again."
-            } catch is CancellationError {
             } catch {
+                // Cancelled: a newer sign-in may already own the code on screen.
+                if Task.isCancelled || error.isCancellation { return }
                 errorMessage = "Plex sign-in failed: \(error.localizedDescription)"
             }
             pinCode = nil
@@ -242,6 +247,7 @@ final class PlexClient: ObservableObject, MediaServerClient {
                 await connect(to: current)
             }
         } catch {
+            if error.isCancellation { return }
             errorMessage = "Plex: could not list servers: \(error.localizedDescription)"
         }
     }
@@ -275,6 +281,11 @@ final class PlexClient: ObservableObject, MediaServerClient {
             sections = []
             shelves = []
             episodesByShow = [:]
+        }
+        if serverName != server.name {
+            // Another server: its rating keys mean other films.
+            items = []
+            markersCache = [:]
         }
         serverName = server.name
         serverToken = server.accessToken ?? ""
@@ -342,9 +353,8 @@ final class PlexClient: ObservableObject, MediaServerClient {
                 }
             }
             publish()
-        } catch is CancellationError {
         } catch {
-            guard generation == loadGeneration else { return }
+            guard generation == loadGeneration, !error.isCancellation else { return }
             // A saved address can go stale (server moved, Docker IP, VPN off): re-probe once.
             if rediscoverOnNetworkError, error is URLError {
                 isBusy = false

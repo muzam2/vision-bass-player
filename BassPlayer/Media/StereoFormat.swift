@@ -93,7 +93,7 @@ enum StereoFormat: String, CaseIterable, Identifiable, Codable {
             }
         }
 
-        if has("mvhevc", "mv hevc", "spatial") || ((codecTag ?? "").lowercased().contains("hvc1") && has("spatial")) {
+        if has("mvhevc", "mv hevc", "spatial video", "spatialvideo", "spatial 3d", "3d spatial") || ((codecTag ?? "").lowercased().contains("hvc1") && has("spatial")) {
             return .mvHEVC
         }
         let says3D = has("3d")

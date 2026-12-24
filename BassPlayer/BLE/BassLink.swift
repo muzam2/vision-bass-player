@@ -110,6 +110,8 @@ final class BassLink: NSObject, ObservableObject {
     private var shouldRun = false
     private var triedSavedReconnect = false
     private var connectTimeout: DispatchWorkItem?
+    /// The last device wasn't a usable receiver: wait before scanning finds it again.
+    private var rejectedDevice = false
     // Queue-confined mirrors of the published state, so the 50 Hz send path and config pushes
     // never touch main-actor properties and SwiftUI is updated at most ~4 times a second.
     private var linkUp = false
@@ -414,6 +416,12 @@ extension BassLink: CBCentralManagerDelegate {
         guard peripheral === self.peripheral else { return }
         DiagLog.log("disconnected: \(error?.localizedDescription ?? "by us")", "bass")
         cleanup()
+        if rejectedDevice {
+            rejectedDevice = false
+            setState(shouldRun ? .scanning : .off)
+            queue.asyncAfter(deadline: .now() + .seconds(5)) { [weak self] in self?.scanIfPossible() }
+            return
+        }
         if shouldRun { scanIfPossible() } else { setState(.off) }
     }
 }
@@ -428,6 +436,7 @@ extension BassLink: CBPeripheralDelegate {
         }
         guard let service = peripheral.services?.first(where: { $0.uuid == Self.serviceUUID }) else {
             DiagLog.log("BassSub service missing on \(peripheral.name ?? "?") — disconnecting", "bass")
+            rejectedDevice = true
             central.cancelPeripheralConnection(peripheral)
             return
         }
@@ -459,6 +468,7 @@ extension BassLink: CBPeripheralDelegate {
             pushConfigOnQueue()
         } else {
             DiagLog.log("BassSub audio characteristic missing on \(peripheral.name ?? "?") — disconnecting", "bass")
+            rejectedDevice = true
             central.cancelPeripheralConnection(peripheral)
         }
     }

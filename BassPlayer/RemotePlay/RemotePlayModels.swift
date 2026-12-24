@@ -15,9 +15,15 @@ struct PSConsole: Codable, Identifiable, Equatable {
     var mac: Data?
     /// 8 bytes, little-endian, of the PSN account that was signed in on the console at pairing.
     var accountID: Data?
+    /// Name typed by the user; wins over what the console calls itself.
+    var customName: String?
 
+    var isRenamed: Bool { !(customName ?? "").isEmpty }
     var isPaired: Bool { registKey?.count == 16 && rpKey?.count == 16 && accountID?.count == 8 }
-    var displayName: String { nickname ?? name }
+    var displayName: String {
+        if let customName, !customName.isEmpty { return customName }
+        return nickname ?? name
+    }
 }
 
 /// Stream quality the console is asked for. The PS5 sends at most 1080p over Remote Play.

@@ -226,9 +226,8 @@ final class JellyfinClient: ObservableObject, MediaServerClient {
                 if page.Items.isEmpty || start >= total { break }
             }
             publish()
-        } catch is CancellationError {
         } catch {
-            guard generation == loadGeneration else { return }
+            guard generation == loadGeneration, !error.isCancellation else { return }
             errorMessage = "Jellyfin: could not load library: \(error.localizedDescription)"
         }
     }
@@ -312,7 +311,7 @@ final class JellyfinClient: ObservableObject, MediaServerClient {
         ])
 
         // AVPlayer path: MP4/MOV play directly, everything else is remuxed/transcoded server-side.
-        let avFriendly = ["mp4", "m4v", "mov"].contains(container ?? "")
+        let avFriendly = Self.playsInAVPlayer(container)
         let avURL: URL?
         if avFriendly {
             avURL = directURL
@@ -395,13 +394,19 @@ final class JellyfinClient: ObservableObject, MediaServerClient {
         return mi
     }
 
+    /// Jellyfin may name the whole format family, e.g. "mov,mp4,m4a,3gp,3g2,mj2".
+    private static func playsInAVPlayer(_ container: String?) -> Bool {
+        (container ?? "").lowercased().split(separator: ",")
+            .contains { ["mp4", "m4v", "mov"].contains($0.trimmingCharacters(in: .whitespaces)) }
+    }
+
     private func streamURLs(itemId: String, mediaSourceId: String, container: String?, base: URL, token: String) -> (direct: URL?, avPlayer: URL?) {
         let directURL = makeURL(base: base, path: "Videos/\(itemId)/stream", query: [
             .init(name: "static", value: "true"),
             .init(name: "mediaSourceId", value: mediaSourceId),
             .init(name: "api_key", value: token),
         ])
-        let avFriendly = ["mp4", "m4v", "mov"].contains(container?.lowercased() ?? "")
+        let avFriendly = Self.playsInAVPlayer(container)
         if avFriendly { return (directURL, directURL) }
         let avURL = makeURL(base: base, path: "Videos/\(itemId)/stream.mp4", query: [
             .init(name: "static", value: "false"),

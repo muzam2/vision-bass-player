@@ -197,6 +197,10 @@ final class FFmpegSession: ObservableObject {
     private var stallRecoveries: [Date] = []
     private var stallGiveUpLogged = Date.distantPast
     private weak var sinkView: MetalPlayView?
+    /// Set by `stop()`: a poll already queued must not hook this session into the next film's player.
+    private var stopped = false
+    /// Called just before the stream is opened again from scratch (its tracks are new objects then).
+    var onReopen: (() -> Void)?
 
     /// Mirror every rendered frame to the immersive screen while it is open. Dolby Vision
     /// profile 5 frames are colour-mapped first (the system renderer can't interpret IPT).
@@ -462,6 +466,7 @@ final class FFmpegSession: ObservableObject {
     }
 
     func stop() {
+        stopped = true
         pollTimer?.invalidate()
         pollTimer = nil
         mainProbe.stop()
@@ -562,6 +567,7 @@ final class FFmpegSession: ObservableObject {
         stallSince = now
         stallPosition = position
         options.startPlayTime = restart
+        onReopen?()
         layer.reopen()
     }
 
@@ -629,7 +635,7 @@ final class FFmpegSession: ObservableObject {
     }
 
     private func poll() {
-        guard let layer = coordinator?.playerLayer else { return }
+        guard !stopped, let layer = coordinator?.playerLayer else { return }
         let player = layer.player
         let pollStart = CACurrentMediaTime()
         defer {
@@ -705,7 +711,8 @@ struct FFmpegPlayerView: View {
     @EnvironmentObject private var bassLink: BassLink
     @EnvironmentObject private var library: LibraryStore
     @EnvironmentObject private var playback: PlaybackController
-    @AppStorage("bass.leadMs") private var leadMs: Int = 0
+    /// The session this view started or adopted; a view that goes away ends only that one.
+    @State private var ownSession: FFmpegSession?
     #if os(visionOS)
     @EnvironmentObject private var immersive: ImmersiveScreenModel
     @Environment(\.openImmersiveSpace) private var openImmersiveSpace
@@ -733,7 +740,10 @@ struct FFmpegPlayerView: View {
         #endif
         .onAppear {
             if bassLink.state == .off { bassLink.start() }
-            let session = playback.begin(item: item, url: url, library: library, leadMs: leadMs)
+            // Coming back from the cinema: the film is already running.
+            let returning = playback.session != nil && playback.item?.id == item.id
+            let session = playback.begin(item: item, url: url, library: library, leadMs: BassRouteProfiles.shared.currentLeadMs)
+            ownSession = session
             session.setStereo(library.effectiveStereo(for: item), immersiveStereo: immersiveStereoActive)
             ImmersiveScreenBridge.shared.projection = library.effectiveProjection(for: item)
             if item.source == .youtube {
@@ -741,8 +751,10 @@ struct FFmpegPlayerView: View {
             }
             ImmersiveScreenBridge.shared.avPlayer = nil
             #if os(visionOS)
-            if (library.autoOpenCinema || library.pendingOpenCinema) && !immersive.isOpen {
-                library.pendingOpenCinema = false
+            // Not when the window merely returns: leaving the cinema would open it again at once.
+            let openCinema = library.pendingOpenCinema || (library.autoOpenCinema && !returning)
+            library.pendingOpenCinema = false
+            if openCinema && !immersive.isOpen {
                 Task {
                     let result = await openImmersiveSpace(id: ImmersiveScreenSpace.id)
                     DiagLog.log("auto-open cinema → \(result)", "immersive")
@@ -751,7 +763,7 @@ struct FFmpegPlayerView: View {
             #endif
         }
         .onDisappear {
-            guard playback.item?.id == item.id else { return }
+            guard playback.item?.id == item.id, ownSession == nil || playback.session === ownSession else { return }
             if playback.detachedForImmersive {
                 DiagLog.log("player window dismissed for the cinema screen; playback continues", "player")
                 return
@@ -764,7 +776,6 @@ struct FFmpegPlayerView: View {
             if immersive.isOpen { immersive.closeRequest += 1 }
             #endif
         }
-        .onChange(of: leadMs) { _, new in playback.session?.setLead(ms: new) }
         .onChange(of: library.effectiveStereo(for: item)) { _, new in playback.session?.setStereo(new, immersiveStereo: immersiveStereoActive) }
         .onChange(of: immersiveStereoActive) { _, _ in playback.session?.setStereo(library.effectiveStereo(for: item), immersiveStereo: immersiveStereoActive) }
         .onChange(of: library.effectiveProjection(for: item)) { _, new in ImmersiveScreenBridge.shared.projection = new }

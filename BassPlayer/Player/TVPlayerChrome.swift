@@ -147,6 +147,7 @@ struct TVPlayerChrome: View {
             toastTask = nil
             MediaControlInput.shared.deactivate(owner: "tv-player")
         }
+        .onChange(of: showDrawer) { _, open in if !open, showControls { scheduleHide() } }
         .sheet(isPresented: $showDrawer) {
             TVPlayerDrawer(
                 item: item,

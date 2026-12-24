@@ -66,10 +66,10 @@ final class NASClient: ObservableObject {
         } else {
             pinnedFolders = []
         }
-        publishToBridge()
         if shares.isEmpty, let host = ProcessInfo.processInfo.environment["BASSPLAYER_E2E_NAS_HOST"], !host.isEmpty {
             shares = [NASShare(name: "CI", kind: .smb, address: host, username: "")]
         }
+        publishToBridge()      // after the line above: property observers don't run in init
     }
 
     /// The bridge serves files off the main actor, so it keeps its own copy of the shares.
@@ -372,7 +372,7 @@ struct WebDAVLister {
         let regex = try! NSRegularExpression(pattern: #"href="([^"?#]+)""#, options: .caseInsensitive)
         for m in regex.matches(in: html, range: NSRange(html.startIndex..., in: html)) {
             guard let r = Range(m.range(at: 1), in: html) else { continue }
-            var href = String(html[r])
+            var href = String(html[r]).replacingOccurrences(of: "&amp;", with: "&")   // HTML-escaped
             let lower = href.lowercased()
             guard !href.hasPrefix("/"), !href.hasPrefix(".."),
                   !lower.hasPrefix("http://"), !lower.hasPrefix("https://") else { continue }

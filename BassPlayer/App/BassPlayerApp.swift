@@ -30,6 +30,7 @@ struct BassPlayerApp: App {
         }
         let link = BassLink()
         BassLinkHolder.shared = link
+        RemotePlayController.restoreMovieSubAfterInterruptedGame(link)
         _bassLink = StateObject(wrappedValue: link)
         let jf = JellyfinClient()
         let px = PlexClient()

@@ -481,6 +481,7 @@ struct ShelfGridView: View {
             if !all.isEmpty || items.isEmpty { items = all }
             error = nil
         } catch {
+            if error.isCancellation { return }
             self.error = "Couldn't load \(link.kind.title.lowercased()): \(error.localizedDescription)"
         }
     }
@@ -500,14 +501,21 @@ struct ShowEpisodesView: View {
             .map { ($0.key, $0.value) }
     }
 
-    /// The last-played episode if unfinished, else the one after it, else the first.
+    /// Season by season with the specials last, as the page shows them.
+    private var inOrder: [MediaItem] { seasons.flatMap(\.episodes) }
+
+    /// The last-played episode if unfinished, else the one after it; with nothing played here,
+    /// the first one not watched yet.
     private var upNext: MediaItem? {
+        func finished(_ ep: MediaItem) -> Bool { library.isWatchedLocally(ep) || ep.isWatched == true }
+        let ordered = inOrder
         if let last = library.recents.first(where: { $0.parentShowKey == show.showKey }),
-           let i = episodes.firstIndex(where: { $0.id == last.id }) {
-            if (library.progress(for: episodes[i]) ?? 0) < 0.9 { return episodes[i] }
-            return i + 1 < episodes.count ? episodes[i + 1] : nil
+           let i = ordered.firstIndex(where: { $0.id == last.id }) {
+            // Finishing an episode clears its position, so no position does not mean unfinished.
+            if library.progress(for: ordered[i]) != nil || !finished(ordered[i]) { return ordered[i] }
+            if i + 1 < ordered.count { return ordered[i + 1] }
         }
-        return episodes.first
+        return ordered.first { !finished($0) } ?? ordered.first
     }
 
     var body: some View {
@@ -552,7 +560,7 @@ struct ShowEpisodesView: View {
                 }
                 if let next = upNext {
                     Button { library.play(next) } label: {
-                        Label(next.id == episodes.first?.id && library.progress(for: next) == nil
+                        Label(next.id == inOrder.first?.id && library.progress(for: next) == nil
                               ? "Play"
                               : "Continue · \(next.episodeCode)", systemImage: "play.fill")
                     }
@@ -571,6 +579,7 @@ struct ShowEpisodesView: View {
             episodes = try await library.episodes(of: show, refresh: refresh)
             error = episodes.isEmpty ? "No playable episodes in this series." : nil
         } catch {
+            if error.isCancellation { return }
             self.error = "Couldn't load episodes: \(error.localizedDescription)"
         }
     }

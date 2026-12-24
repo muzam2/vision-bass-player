@@ -630,8 +630,7 @@ final class NuvioClient: ObservableObject {
         if item.directURL != nil, let t = item.nuvioStream?.resolvedAt, Date().timeIntervalSince(t) < 300 {
             return item
         }
-        if let ref = item.nuvioStream, let hash = ref.infoHash {
-            guard debrid.isConfigured, let provider = debrid.provider else { throw DebridError.notConfigured }
+        if let ref = item.nuvioStream, let hash = ref.infoHash, debrid.isConfigured, let provider = debrid.provider {
             async let addonSubtitles = fetchSubtitles(type: ref.type, id: Self.baseMetaId(from: ref.videoId), videoId: ref.videoId, preferredLanguage: preferredSubtitleLanguage)
             let r = try await DebridResolver.resolve(
                 .init(infoHash: hash, trackers: ref.trackers ?? [], fileIdx: ref.fileIdx, filename: ref.filename,
@@ -647,20 +646,24 @@ final class NuvioClient: ObservableObject {
             return out
         }
         guard let ref = item.nuvioStream else { return item }
+        // A torrent without a debrid service: only good if the addon itself has a link for it.
+        let isTorrent = ref.infoHash != nil
         async let addonSubtitles = fetchSubtitles(type: ref.type, id: Self.baseMetaId(from: ref.videoId), videoId: ref.videoId, preferredLanguage: preferredSubtitleLanguage)
         let addon = ref.addonID.flatMap { id in addons.first { $0.id == id } }
             ?? (!ref.addonBase.isEmpty ? addons.first { $0.base == ref.addonBase } : nil)
         guard let addon,
               let fresh = try? await streams(addon, type: ref.type, videoId: ref.videoId).filter(\.isPlayable),
               !fresh.isEmpty else {
+            if isTorrent { throw DebridError.notConfigured }
             var out = item
             let fetchedSubs = await addonSubtitles
             if !fetchedSubs.isEmpty { out.subtitleURLs = Self.mergeURLs(out.subtitleURLs, fetchedSubs) }
             return out
         }
-        let pick = fresh.first { ref.bingeGroup != nil && $0.bingeGroup == ref.bingeGroup }
+        let same = fresh.first { ref.bingeGroup != nil && $0.bingeGroup == ref.bingeGroup }
             ?? fresh.first { ref.filename != nil && $0.filename == ref.filename }
-            ?? fresh[0]
+        if same == nil, isTorrent { throw DebridError.notConfigured }
+        let pick = same ?? fresh[0]
         var out = item
         out.directURL = pick.url
         out.avPlayerURL = pick.url
@@ -755,7 +758,7 @@ final class NuvioClient: ObservableObject {
         let subs = (s["subtitles"] as? [[String: Any]] ?? []).compactMap { ($0["url"] as? String).flatMap(URL.init(string:)) }
         let link = (s["url"] as? String).flatMap { u -> URL? in
             guard let url = URL(string: u), let scheme = url.scheme?.lowercased(),
-                  ["http", "https", "smb", "ftp", "rtmp", "rtsp"].contains(scheme) else { return nil }
+                  ["http", "https", "ftp", "rtmp", "rtsp"].contains(scheme) else { return nil }
             return url
         }
         return NuvioStream(addonID: addon.id, addonName: addon.name, addonBase: addon.base,

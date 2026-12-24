@@ -20,6 +20,35 @@
 - **Owner's constraints:** no Mac, free Apple ID, Plex token never printed, no PHI in chat,
   don't fork public repos on his behalf without asking (§1).
 
+**Code audit, 2026-12-24 (branch `fix/full-codebase-audit`):** all first-party Swift, the Remote
+Play bridge, the firmware and our KSPlayer changes were read end to end. Everything below is from
+reading the code; **none of it has been tried on the headset, the Apple TV or the board yet.**
+- *Build:* `MTLFXSpatialScaler` needs tvOS **27.2** in the current SDK (was guarded with 27.1).
+- *Cinema:* with auto-open on, leaving the cinema opened it again; coming back to the window
+  fetched a new link and could restart a debrid/YouTube film; Bass lead changes were ignored while
+  no player window existed (`PlaybackController.followLead` now applies them); the smooth recentre
+  cancelled itself.
+- *Playing the same item again* while its window is open (from the start, another version, after an
+  error or the end) did nothing on visionOS: `LibraryStore.needsRestart` + `restartCounter`.
+- *Sync test in the app:* its thump left 100 ms earlier than a film's bass does (the mixer tap hands
+  over 100 ms at a time), so the lead tuned with it was about 100 ms short. A lead found with the
+  calibration *videos* was always right. The 100 ms is derived from the buffer size, not measured.
+- *SMB bridge / YouTube proxy:* the loopback server comes back on the same port after the system
+  closed its socket, so URLs a player already holds keep working.
+- *Sources:* cancelled requests are no longer shown as errors; Plex sign-in survives a 429/5xx while
+  polling; switching Plex server clears the old server's items; Jellyfin's `mov,mp4,…` container
+  lists count as MP4; a torrent item without a debrid service uses the addon's own link or says why
+  not; `smb://` links from outside are refused (FFmpeg has no SMB); a series' "Continue" button
+  goes on after a finished episode instead of offering it again.
+- *Language matching:* a track with a known language code is judged by the code, and short codes
+  match whole words only ("ita" used to match "Digital").
+- *Remote Play:* a cancelled connection no longer overwrites the state of the next one; the films'
+  sub level is restored if the app was killed during a game; renaming a console works.
+- *Receiver:* a device without our service is retried every 5 s instead of in a tight loop; the
+  firmware's dropped-packet count ignores sequence restarts.
+Known and left alone: opening a second, different item leaves the first player window behind as a
+black one; the AVPlayer backend has no resume or progress reporting.
+
 Last updated 2026-11-08 (v0.2.x on `main`). Compiles for visionOS and tvOS. **Installed on the
 owner's Vision Pro on 2026-11-08** (see §1 for the sideloading route). First run found three
 breakages, all fixed on `main` the same day: Plex ("server with the specified host name could

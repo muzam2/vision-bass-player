@@ -70,6 +70,9 @@ struct ImmersiveScreenView: View {
         var animDuration: CFTimeInterval = 0
         var animFromPos: SIMD3<Float> = .zero
         var animFromOri = simd_quatf(angle: 0, axis: [0, 1, 0])
+        /// Tilt and height the last recentre set itself; only other values cancel its animation.
+        var recentredTilt: Double?
+        var recentredHeight: Double?
     }
 
     /// Marks the entities a tap on which shows/hides the panel (not the panel itself).
@@ -221,8 +224,8 @@ struct ImmersiveScreenView: View {
         }
         .onChange(of: model.width) { _, _ in cancelRecentreAnim() }
         .onChange(of: model.distance) { _, _ in cancelRecentreAnim() }
-        .onChange(of: model.height) { _, _ in cancelRecentreAnim() }
-        .onChange(of: model.tilt) { _, _ in cancelRecentreAnim() }
+        .onChange(of: model.height) { _, new in if new != state.recentredHeight { cancelRecentreAnim() } }
+        .onChange(of: model.tilt) { _, new in if new != state.recentredTilt { cancelRecentreAnim() } }
         .onChange(of: playback.state) { _, s in
             switch s {
             case .bufferFinished:
@@ -632,6 +635,8 @@ struct ImmersiveScreenView: View {
         let p = SIMD3<Float>(t.columns.3.x, t.columns.3.y, t.columns.3.z)
         let f = -SIMD3<Float>(t.columns.2.x, t.columns.2.y, t.columns.2.z)
         model.recentre(headPosition: p, headForward: f)
+        state.recentredTilt = model.tilt
+        state.recentredHeight = model.height
         return true
     }
 
@@ -847,7 +852,7 @@ struct ImmersiveControlPanel: View {
                 }
 
                 #if canImport(MetalFX)
-                if #available(visionOS 1.0, tvOS 27.1, *) {
+                if #available(visionOS 1.0, tvOS 27.2, *) {
                     Button {
                         onInteract()
                         rp.settings.upscale4K.toggle()

@@ -14,7 +14,7 @@ enum ExternalPlayLink {
     static let schemes: Set<String> = ["bassplayer", "outplayer", "open-vidhub"]
 
     /// Stream schemes FFmpeg can open for us.
-    private static let streamSchemes: Set<String> = ["http", "https", "smb", "ftp", "rtmp", "rtsp"]
+    private static let streamSchemes: Set<String> = ["http", "https", "ftp", "rtmp", "rtsp"]
 
     /// The item to play for a link, or nil if it isn't one of ours or carries no usable stream.
     static func item(from link: URL) -> MediaItem? {

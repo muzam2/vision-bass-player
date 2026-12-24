@@ -59,6 +59,13 @@ struct PlayerView: View {
         .task(id: item.id) {
             resolved = nil
             resolveError = nil
+            // Back from the cinema with the film still running: keep its stream. Asking for a fresh
+            // link (debrid, YouTube) would start it again.
+            if let active = library.playback.item, active.id == item.id,
+               library.playback.session != nil, library.playback.state != .error {
+                resolved = active
+                return
+            }
             DiagLog.log("open \(item.source.rawValue) · \(item.title) · \(item.container ?? "?")/\(item.videoCodec ?? "?") \(item.width ?? 0)x\(item.height ?? 0) \(item.videoRange ?? "") stereo=\(item.stereo?.rawValue ?? "-")", "player")
             do { resolved = try await library.resolve(item) } catch {
                 resolveError = error.localizedDescription

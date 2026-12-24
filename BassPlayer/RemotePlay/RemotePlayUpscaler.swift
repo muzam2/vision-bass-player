@@ -22,7 +22,7 @@ import os
 /// The picture controls (Settings → Picture adjustment) are applied in the same Core Image pass,
 /// so they cost nothing extra here. Any failure returns `nil` and the caller shows the native
 /// frame (with the picture controls applied separately), so the stream never breaks.
-@available(visionOS 1.0, tvOS 27.1, iOS 16.0, macOS 13.0, *)
+@available(visionOS 1.0, tvOS 27.2, iOS 16.0, macOS 13.0, *)
 final class RemotePlayUpscaler: @unchecked Sendable {
     private struct Mode: Equatable {
         let hdr: Bool

@@ -125,6 +125,11 @@ final class BassCalibrator: ObservableObject {
         private var engine: AVAudioEngine?
         private var sourceNode: AVAudioSourceNode?
 
+        /// A film's bass leaves this much after the sound it belongs to: the mixer tap hands over
+        /// 100 ms at a time (see `BassLink`'s pacing). The test thump has to be as late, or the lead
+        /// tuned here comes out 100 ms too short for films.
+        private static let filmTapDelayMs: UInt64 = 100
+
         // Packetiser state (confined to `queue`, monotonic across runs).
         private var sequence: UInt16 = 0
         private var samplesEmitted: UInt64 = 0
@@ -231,7 +236,7 @@ final class BassCalibrator: ObservableObject {
                     // Guard against long OS timer hiccups drifting the BLE stream from the audio clock.
                     let expectedNow = p.syncOriginSeconds + Double(cycleSampleOffset) / 1000.0
                     let actualNow = Self.hostNowSeconds()
-                    if abs(actualNow - expectedNow) > 0.15 {
+                    if abs(actualNow - expectedNow) > 0.03 {
                         let resyncedOrigin = actualNow - Double(cycleSampleOffset) / 1000.0
                         self.paramsLock.withLock { s in
                             if s.generation == gen {
@@ -242,7 +247,7 @@ final class BassCalibrator: ObservableObject {
 
                     let level = BassLevel.linear
                     for i in 0..<20 {
-                        let cycleMs = Int((cycleSampleOffset + UInt64(i)) % 1000)
+                        let cycleMs = Int((cycleSampleOffset + UInt64(i) + 1000 - Self.filmTapDelayMs) % 1000)
                         let raw: Float
                         if !p.muted && cycleMs < 60 {
                             // 60 ms 50 Hz cosine-windowed (Hann) thump burst at t = 0 of each 1.0 s cycle.

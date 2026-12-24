@@ -244,7 +244,8 @@ class AudioCB : public NimBLECharacteristicCallbacks {
 
     if (haveSeq) {
       uint16_t expected = (uint16_t)(lastSeq + 1);
-      if (seq != expected) statDroppedPkts += (uint16_t)(seq - expected);
+      uint16_t gap = (uint16_t)(seq - expected);
+      if (gap < 500) statDroppedPkts += gap;   // more (10 s) is a restarted or older sequence, not loss
     }
     lastSeq = seq;
     haveSeq = true;

@@ -182,6 +182,11 @@ where the app can play them (a NAS share is easiest).
 
 On the author's Vision Pro the two met between 120 and 160 ms, so Bass lead is 140 ms.
 
+**Without a NAS:** Settings → **Calibrate subwoofer sync & tone…** plays the same click and thump
+from the app. Raise or lower **Bass lead** until they are one hit. If you tuned Bass lead this way
+with a build from before 24 December 2026, do it again: that test came out about 100 ms too low.
+(A lead found with the videos is still right.)
+
 **By ear, with a film:**
 
 | Symptom | Fix |
@@ -329,6 +334,7 @@ in the app; game sound goes to the sub like a film's.
    The number expires after five minutes.
 
 **Play**
+- To rename a console, open it and change **Name**. Clear the field to get its own name back.
 - Open the console → **Play**. If it is in rest mode, the app wakes it first (up to ~40 s).
 - The stream opens in its own window. **Cinema** moves it to the big screen; leaving the
   cinema brings the window back. **Rest mode** puts the PS5 to sleep. Closing the window

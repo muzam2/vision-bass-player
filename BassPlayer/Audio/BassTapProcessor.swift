@@ -51,7 +51,10 @@ final class BassTapProcessor {
             },
             process: { tap, numberFrames, _, bufferListInOut, numberFramesOut, flagsOut in
                 let status = MTAudioProcessingTapGetSourceAudio(tap, numberFrames, bufferListInOut, flagsOut, nil, numberFramesOut)
-                guard status == noErr else { return }
+                guard status == noErr else {
+                    numberFramesOut.pointee = 0
+                    return
+                }
                 let me = Unmanaged<BassTapProcessor>.fromOpaque(MTAudioProcessingTapGetStorage(tap)).takeUnretainedValue()
                 guard me.isValidFormat else { return }
                 me.extractor.process(bufferList: bufferListInOut, frames: Int(numberFramesOut.pointee))

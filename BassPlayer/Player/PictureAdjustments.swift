@@ -92,7 +92,7 @@ final class PictureAdjustments: ObservableObject, @unchecked Sendable {
         // otherwise the picture controls alone, at the frame's own size.
         var upscale: (CVPixelBuffer) -> CVPixelBuffer? = { _ in nil }
         #if canImport(MetalFX)
-        if #available(visionOS 1.0, tvOS 27.1, iOS 16.0, macOS 13.0, *) {
+        if #available(visionOS 1.0, tvOS 27.2, iOS 16.0, macOS 13.0, *) {
             // Allocate lazily on the first upscaled frame so turning upscaling off costs zero GPU
             // memory/CIContext overhead, and release pools when switched off.
             let upscalerLock = NSLock()

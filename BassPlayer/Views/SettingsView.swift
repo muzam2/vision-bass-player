@@ -78,7 +78,7 @@ struct SettingsView: View {
                 }
             }
             #if canImport(MetalFX)
-            if #available(visionOS 1.0, tvOS 27.1, *) {
+            if #available(visionOS 1.0, tvOS 27.2, *) {
                 Toggle("4K upscaling for films and YouTube (MetalFX)", isOn: $picture.upscaleFilms)
             }
             #endif
@@ -388,7 +388,7 @@ struct SettingsView: View {
     private var about: some View {
         Section {
             LabeledContent("Version", value: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?")
-            LabeledContent("Player", value: "KSPlayer · FFmpeg 6.1 (patched)")
+            LabeledContent("Player", value: "KSPlayer · FFmpeg 9.1 (patched)")
             if let expiry = SideloadExpiry.current {
                 LabeledContent("Sideload certificate") {
                     Text(expiry.summaryText)
